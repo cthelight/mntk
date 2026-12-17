@@ -236,6 +236,18 @@ pub struct TvOpts {
     #[arg(long)]
     pub llm_api_key: Option<String>,
 
+    /// Total seconds to wait for the LLM endpoint to answer one request.
+    ///
+    /// Overrides llm.timeout_secs in the config file; each retry attempt
+    /// gets the full budget. Raise it for slow local models with long
+    /// prompts; the default is 30 seconds.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub llm_timeout: Option<u64>,
+
     /// Maximum subtitle characters sent to the LLM.
     ///
     /// Longer text is trimmed head and tail (both ends identify an
@@ -386,6 +398,8 @@ mod tests {
         assert!(opts.subtitle_chars.is_none());
         // Unset: superdense applies.
         assert!(opts.name_density.is_none());
+        // Unset: the transport's 30-second default applies.
+        assert!(opts.llm_timeout.is_none());
     }
 
     #[test]
@@ -412,6 +426,8 @@ mod tests {
             "llama3",
             "--llm-api-key",
             "sk-test-key",
+            "--llm-timeout",
+            "300",
             "--subtitle-chars",
             "8000",
         ]);
@@ -437,6 +453,7 @@ mod tests {
         );
         assert_eq!(opts.llm_model.as_deref(), Some("llama3"));
         assert_eq!(opts.llm_api_key.as_deref(), Some("sk-test-key"));
+        assert_eq!(opts.llm_timeout, Some(300));
         assert_eq!(opts.subtitle_chars, Some(8000));
     }
 
@@ -453,6 +470,12 @@ mod tests {
     fn tv_requires_at_least_one_path() {
         let result = Cli::try_parse_from(["mntk", "tv"]);
         assert!(result.is_err(), "the path arguments are required");
+    }
+
+    #[test]
+    fn tv_rejects_a_nonpositive_timeout() {
+        let result = Cli::try_parse_from(["mntk", "tv", "a.mkv", "--llm-timeout", "0"]);
+        assert!(result.is_err(), "the timeout must be at least one second");
     }
 
     #[test]

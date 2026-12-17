@@ -189,6 +189,7 @@ mntk tv [OPTIONS] <FILES>...
 | `--llm-base-url <URL>` | OpenAI-compatible endpoint, e.g. `http://localhost:11434/v1`. Overrides `MNTK_LLM_BASE_URL` and `llm.base_url`. No default. |
 | `--llm-model <MODEL>` | Model name to request. Overrides `MNTK_LLM_MODEL` and `llm.model`. No default. |
 | `--llm-api-key <KEY>` | API key for the endpoint, sent as an `Authorization: Bearer` header. Overrides `MNTK_LLM_API_KEY` and `llm.api_key`. Optional — local endpoints need no auth. |
+| `--llm-timeout <SECONDS>` | Total time budget for one LLM request (each retry gets the full budget). Overrides `llm.timeout_secs`; default 30 s — raise it for slow local models with long prompts. |
 | `--subtitle-chars <N>` | Subtitle-text budget per request; overrides `tv.subtitle_chars` (default 24000); longer text is trimmed head and tail. |
 
 Series selection, the season prompt, and the rename preview use the same
@@ -250,6 +251,7 @@ llm:
   base_url: "http://localhost:11434/v1"  # OpenAI-compatible endpoint (no default)
   model: "llama3"                        # model name to request (no default)
   api_key: "sk-..."                      # optional; sent as a Bearer token
+  timeout_secs: 300                      # optional; per-request budget (default 30)
 tv:
   subtitle_chars: 24000                  # subtitle budget per request; --subtitle-chars overrides
   name_density: superdense               # superdense | dense | standard | verbose | superverbose

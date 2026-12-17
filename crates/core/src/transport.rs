@@ -107,9 +107,16 @@ pub struct UreqTransport {
 
 impl UreqTransport {
     pub fn new() -> Self {
+        Self::with_timeout(TIMEOUT)
+    }
+
+    /// A transport whose every request gets `timeout` as its total time
+    /// budget (connect, send, and body). Each retry attempt of a
+    /// retryable response gets the full budget again.
+    pub fn with_timeout(timeout: Duration) -> Self {
         let agent = ureq::Agent::new_with_config(
             ureq::config::Config::builder()
-                .timeout_global(Some(TIMEOUT))
+                .timeout_global(Some(timeout))
                 .build(),
         );
         Self { agent }

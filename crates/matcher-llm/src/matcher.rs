@@ -59,13 +59,35 @@ impl LlmMatcher {
     /// Create a matcher using the production ureq transport.
     ///
     /// `api_key`, when `Some`, is sent as an `Authorization: Bearer`
-    /// header on every request.
+    /// header on every request. Each request gets the transport's
+    /// default time budget (30 seconds); [`LlmMatcher::with_timeout`]
+    /// configures a different one.
     pub fn new(
         base_url: impl Into<String>,
         model: impl Into<String>,
         api_key: Option<String>,
     ) -> Self {
         Self::with_transport(base_url, model, api_key, Box::new(UreqTransport::new()))
+    }
+
+    /// Create a matcher using the production ureq transport with a custom
+    /// total time budget per request.
+    ///
+    /// Slow local models — long prompts, heavy generation — can need far
+    /// more than the 30-second default, so the budget is configurable
+    /// rather than fixed. Each retry attempt gets the full budget.
+    pub fn with_timeout(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        api_key: Option<String>,
+        timeout: std::time::Duration,
+    ) -> Self {
+        Self::with_transport(
+            base_url,
+            model,
+            api_key,
+            Box::new(UreqTransport::with_timeout(timeout)),
+        )
     }
 
     /// Create a matcher with a custom transport (used by tests).

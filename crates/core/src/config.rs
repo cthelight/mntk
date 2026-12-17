@@ -84,6 +84,10 @@ pub struct LlmConfig {
     /// The API key for the endpoint, sent as an `Authorization: Bearer`
     /// header, if set.
     pub api_key: Option<String>,
+    /// The total time budget in seconds for one LLM request, when set in
+    /// the config file. The `--llm-timeout` flag overrides it; with
+    /// neither set, the transport's 30-second default applies.
+    pub timeout_secs: Option<u64>,
 }
 
 /// `mntk tv`-specific settings.
@@ -185,6 +189,7 @@ impl Config {
                 base_url: nonempty(raw.llm.base_url),
                 model: nonempty(raw.llm.model),
                 api_key: nonempty(raw.llm.api_key),
+                timeout_secs: raw.llm.timeout_secs,
             },
             tv: TvConfig {
                 subtitle_chars: raw.tv.subtitle_chars,
@@ -278,6 +283,7 @@ struct RawLlm {
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
+    timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -398,6 +404,15 @@ mod tests {
         assert!(config.llm.model.is_none());
         // The API key is optional: a local endpoint needs no auth.
         assert!(config.llm.api_key.is_none());
+        // Nor is the timeout: the transport's 30-second default applies.
+        assert!(config.llm.timeout_secs.is_none());
+    }
+
+    #[test]
+    fn llm_timeout_secs_is_parsed() {
+        let file = TempFile::new("llm", "llm:\n  timeout_secs: 300\n");
+        let config = Config::load(Some(file.path())).unwrap();
+        assert_eq!(config.llm.timeout_secs, Some(300));
     }
 
     #[test]

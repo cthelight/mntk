@@ -516,7 +516,23 @@ fn build_matcher(opts: &TvOpts, config: &Config) -> Result<LlmMatcher> {
         env_api_key.as_deref(),
         config.llm.api_key.as_deref(),
     ]);
-    Ok(LlmMatcher::new(base_url, model, api_key))
+    // The timeout resolves flag first, then the config file; there is no
+    // environment counterpart, and with neither set the transport's
+    // 30-second default applies. The flag rejects 0 at parse time, but a
+    // config value needs its own check.
+    let timeout = opts.llm_timeout.or(config.llm.timeout_secs);
+    if timeout == Some(0) {
+        bail!("llm.timeout_secs in the config file must be at least 1 second");
+    }
+    Ok(match timeout {
+        Some(secs) => LlmMatcher::with_timeout(
+            base_url,
+            model,
+            api_key,
+            std::time::Duration::from_secs(secs),
+        ),
+        None => LlmMatcher::new(base_url, model, api_key),
+    })
 }
 
 /// The subtitle-text budget per matching request: the `--subtitle-chars`
@@ -638,6 +654,7 @@ mod tests {
             llm_base_url: None,
             llm_model: None,
             llm_api_key: None,
+            llm_timeout: None,
             subtitle_chars: None,
             name_density: None,
         }
