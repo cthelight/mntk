@@ -1,0 +1,8 @@
+[package]
+name = "mntk-matroska"
+description = "Pure-Rust Matroska/MKV reader: track listing and text subtitle extraction for mntk"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true

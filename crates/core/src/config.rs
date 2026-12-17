@@ -13,12 +13,26 @@ use thiserror::Error;
 pub const DEFAULT_SOURCE: &str = "omdb";
 /// The default OMDB API base URL (the free API endpoint).
 pub const OMDB_DEFAULT_BASE_URL: &str = "http://www.omdbapi.com";
+/// The default TMDB API base URL (the public REST API v3).
+pub const TMDB_DEFAULT_BASE_URL: &str = "https://api.themoviedb.org/3";
 
 /// Environment variables that may carry the OMDB API key, in priority order.
 pub const OMDB_API_KEY_ENV: &str = "OMDB_API_KEY";
 /// Legacy environment variable name, kept for compatibility with the
 /// original bash scripts.
 pub const OMDB_API_KEY_ENV_LEGACY: &str = "OMDB_ID";
+/// Environment variable that may carry the TMDB API key (v3 key or v4 read
+/// access token).
+pub const TMDB_API_KEY_ENV: &str = "TMDB_API_KEY";
+/// Environment variable that may carry the local LLM's OpenAI-compatible
+/// base URL. There is no default: the endpoint must be configured.
+pub const LLM_BASE_URL_ENV: &str = "MNTK_LLM_BASE_URL";
+/// Environment variable that may carry the LLM model name. There is no
+/// default: the model must be configured.
+pub const LLM_MODEL_ENV: &str = "MNTK_LLM_MODEL";
+/// Environment variable that may carry the API key for the LLM endpoint.
+/// Optional: local endpoints (Ollama, llama.cpp, ...) need no auth.
+pub const LLM_API_KEY_ENV: &str = "MNTK_LLM_API_KEY";
 
 /// The fully resolved mntk configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +43,10 @@ pub struct Config {
     pub embed_imdb_id: bool,
     /// OMDB-specific settings.
     pub omdb: OmdbConfig,
+    /// TMDB-specific settings.
+    pub tmdb: TmdbConfig,
+    /// Local LLM settings (no defaults: the endpoint must be configured).
+    pub llm: LlmConfig,
 }
 
 /// OMDB-specific settings.
@@ -40,12 +58,40 @@ pub struct OmdbConfig {
     pub base_url: String,
 }
 
+/// TMDB-specific settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TmdbConfig {
+    /// The TMDB API key (v3 key or v4 read access token), if set in the
+    /// config file.
+    pub api_key: Option<String>,
+    /// The TMDB API base URL.
+    pub base_url: String,
+}
+
+/// Local LLM settings for the `tv` command's subtitle matching.
+///
+/// There are no defaults for the endpoint and model: both must come from
+/// the CLI, the environment, or the config file. The API key is optional
+/// — local endpoints need no auth.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LlmConfig {
+    /// The OpenAI-compatible base URL (e.g. `http://localhost:11434/v1`).
+    pub base_url: Option<String>,
+    /// The model name to request.
+    pub model: Option<String>,
+    /// The API key for the endpoint, sent as an `Authorization: Bearer`
+    /// header, if set.
+    pub api_key: Option<String>,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             source: DEFAULT_SOURCE.to_string(),
             embed_imdb_id: true,
             omdb: OmdbConfig::default(),
+            tmdb: TmdbConfig::default(),
+            llm: LlmConfig::default(),
         }
     }
 }
@@ -55,6 +101,15 @@ impl Default for OmdbConfig {
         Self {
             api_key: None,
             base_url: OMDB_DEFAULT_BASE_URL.to_string(),
+        }
+    }
+}
+
+impl Default for TmdbConfig {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            base_url: TMDB_DEFAULT_BASE_URL.to_string(),
         }
     }
 }
@@ -102,6 +157,16 @@ impl Config {
                 base_url: nonempty(raw.omdb.base_url)
                     .unwrap_or_else(|| OMDB_DEFAULT_BASE_URL.to_string()),
             },
+            tmdb: TmdbConfig {
+                api_key: nonempty(raw.tmdb.api_key),
+                base_url: nonempty(raw.tmdb.base_url)
+                    .unwrap_or_else(|| TMDB_DEFAULT_BASE_URL.to_string()),
+            },
+            llm: LlmConfig {
+                base_url: nonempty(raw.llm.base_url),
+                model: nonempty(raw.llm.model),
+                api_key: nonempty(raw.llm.api_key),
+            },
         })
     }
 }
@@ -118,6 +183,26 @@ pub fn default_path() -> Option<PathBuf> {
 pub fn api_key_from_env() -> Option<String> {
     nonempty(std::env::var(OMDB_API_KEY_ENV).ok())
         .or_else(|| nonempty(std::env::var(OMDB_API_KEY_ENV_LEGACY).ok()))
+}
+
+/// Read the TMDB API key from the environment.
+pub fn tmdb_api_key_from_env() -> Option<String> {
+    nonempty(std::env::var(TMDB_API_KEY_ENV).ok())
+}
+
+/// Read the LLM base URL from the environment.
+pub fn llm_base_url_from_env() -> Option<String> {
+    nonempty(std::env::var(LLM_BASE_URL_ENV).ok())
+}
+
+/// Read the LLM model name from the environment.
+pub fn llm_model_from_env() -> Option<String> {
+    nonempty(std::env::var(LLM_MODEL_ENV).ok())
+}
+
+/// Read the LLM API key from the environment.
+pub fn llm_api_key_from_env() -> Option<String> {
+    nonempty(std::env::var(LLM_API_KEY_ENV).ok())
 }
 
 /// Combine API key sources in priority order: CLI flag, environment, config
@@ -145,6 +230,8 @@ struct RawConfig {
     source: Option<String>,
     embed_imdb_id: Option<bool>,
     omdb: RawOmdb,
+    tmdb: RawTmdb,
+    llm: RawLlm,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -152,6 +239,21 @@ struct RawConfig {
 struct RawOmdb {
     api_key: Option<String>,
     base_url: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawTmdb {
+    api_key: Option<String>,
+    base_url: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawLlm {
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
 }
 
 /// Errors from loading or parsing the configuration.
@@ -238,6 +340,40 @@ mod tests {
         assert!(config.embed_imdb_id);
         assert_eq!(config.omdb.api_key.as_deref(), Some("key123"));
         assert_eq!(config.omdb.base_url, OMDB_DEFAULT_BASE_URL);
+    }
+
+    #[test]
+    fn tmdb_and_llm_sections_are_parsed() {
+        let file = TempFile::new(
+            "tmdb-llm",
+            "tmdb:\n  api_key: tmdb-key\n  base_url: https://tmdb.example.com/3\nllm:\n  base_url: http://localhost:11434/v1\n  model: llama3\n  api_key: llm-key\n",
+        );
+        let config = Config::load(Some(file.path())).unwrap();
+        assert_eq!(config.tmdb.api_key.as_deref(), Some("tmdb-key"));
+        assert_eq!(config.tmdb.base_url, "https://tmdb.example.com/3");
+        assert_eq!(
+            config.llm.base_url.as_deref(),
+            Some("http://localhost:11434/v1")
+        );
+        assert_eq!(config.llm.model.as_deref(), Some("llama3"));
+        assert_eq!(config.llm.api_key.as_deref(), Some("llm-key"));
+    }
+
+    #[test]
+    fn llm_has_no_defaults() {
+        let config = Config::default();
+        assert_eq!(config.llm, LlmConfig::default());
+        assert!(config.llm.base_url.is_none());
+        assert!(config.llm.model.is_none());
+        // The API key is optional: a local endpoint needs no auth.
+        assert!(config.llm.api_key.is_none());
+    }
+
+    #[test]
+    fn tmdb_defaults_to_the_public_base_url() {
+        let config = Config::default();
+        assert_eq!(config.tmdb.base_url, TMDB_DEFAULT_BASE_URL);
+        assert!(config.tmdb.api_key.is_none());
     }
 
     #[test]

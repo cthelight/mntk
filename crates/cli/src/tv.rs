@@ -1,0 +1,792 @@
+//! The `mntk tv` command.
+//!
+//! Takes MKV files (or directories scanned recursively), identifies the
+//! series and season they belong to, extracts each file's subtitle text in
+//! pure Rust, asks a local LLM which episode(s) the file contains — one
+//! file may hold several episodes — and renames the file into the
+//! Jellyfin/Plex TV layout:
+//!
+//! `<Show (Year)>/Season NN/<Show (Year)> - S01E02 - <Episode Title> [imdbid-ttXXXXXXX].<ext>`
+//!
+//! Files the LLM cannot identify confidently — or whose claimed episodes
+//! conflict with an earlier file — are reported and left in place.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use mntk_core::config::{self, Config, LLM_BASE_URL_ENV, LLM_MODEL_ENV};
+use mntk_core::naming::plan_episode_rename;
+use mntk_core::source::{EpisodeInfo, SeriesSearchResult, SeriesSource};
+use mntk_matcher_llm::{LlmMatcher, MatchRequest, MatchResult, truncate_subtitle};
+
+use crate::cli::{GlobalOpts, Source, TvOpts};
+use crate::movie::{Interrupted, derive_query, is_interactive, move_file};
+use crate::tui::{self, Choice};
+
+/// The model's confidence below which a file is left alone.
+const CONFIDENCE_FLOOR: f64 = 0.5;
+
+pub fn run(opts: TvOpts, global: GlobalOpts) -> Result<()> {
+    let files = collect_mkv_files(&opts.files)?;
+    if files.is_empty() {
+        bail!("no .mkv files found");
+    }
+
+    let config = Config::load(global.config.as_deref())?;
+    let kind = crate::cli::resolve_source(&global, &config)?;
+    let source = crate::sources::build_series_source(kind, &global, &config)?;
+    // Checked before any search: a missing LLM config should not cost a
+    // round trip to the metadata source.
+    let matcher = build_matcher(&opts, &config)?;
+
+    let embed_imdb_id = config.embed_imdb_id && !opts.no_imdb_id;
+    let base =
+        std::env::current_dir().context("failed to determine the current working directory")?;
+
+    let series = choose_series(&*source, kind, &opts, &files, embed_imdb_id)?;
+    let season = choose_season(&opts, &files)?;
+    let episodes = source.list_episodes(&series, season).with_context(|| {
+        format!(
+            "listing the episodes of {:?} season {season} failed",
+            series.title
+        )
+    })?;
+    if episodes.is_empty() {
+        bail!(
+            "{:?} season {season} has no episodes on the metadata source",
+            series.title
+        );
+    }
+    // Best-effort: the search hit may already carry the IMDB id (OMDB);
+    // otherwise the source resolves it with one extra request (TMDB).
+    let imdb_id = series.imdb_id.clone().or_else(|| source.imdb_id(&series));
+
+    let mut claimed: HashSet<u32> = HashSet::new();
+    let mut done = 0;
+    let mut skipped = 0;
+    for file in &files {
+        let outcome = process_file(
+            file,
+            &series,
+            season,
+            &episodes,
+            imdb_id.as_deref(),
+            embed_imdb_id,
+            &matcher,
+            &opts,
+            &base,
+            &mut claimed,
+        );
+        match outcome {
+            Ok(true) => done += 1,
+            Ok(false) => skipped += 1,
+            Err(error) => {
+                eprintln!("mntk: {}: {error:#}", file.display());
+                skipped += 1;
+            }
+        }
+    }
+
+    if opts.dry_run {
+        println!("dry run: {done} file(s) would be renamed, {skipped} skipped");
+    } else {
+        println!("done: {done} renamed, {skipped} skipped");
+    }
+    Ok(())
+}
+
+/// Matches and renames (or plans) one file.
+///
+/// Returns `Ok(true)` when the file was renamed — or would be, in a dry
+/// run — and `Ok(false)` when it was skipped; the reason is reported
+/// either way. The episodes the match claimed are recorded in `claimed`
+/// so later files cannot steal them.
+#[allow(clippy::too_many_arguments)]
+fn process_file(
+    file: &Path,
+    series: &SeriesSearchResult,
+    season: u32,
+    episodes: &[EpisodeInfo],
+    imdb_id: Option<&str>,
+    embed_imdb_id: bool,
+    matcher: &LlmMatcher,
+    opts: &TvOpts,
+    base: &Path,
+    claimed: &mut HashSet<u32>,
+) -> Result<bool> {
+    let subtitles = extract_text(file)?;
+    let text = truncate_subtitle(&subtitles, opts.subtitle_chars);
+    // The file's length is matching context, not a requirement: a file
+    // that declares no usable duration still gets matched, just without
+    // that hint.
+    let file_duration = mntk_matroska::duration(file).ok().flatten();
+
+    let request = MatchRequest {
+        show: &series.title,
+        year: series.year,
+        season,
+        episodes,
+        file_duration,
+        subtitles: &text,
+    };
+    let match_result = matcher
+        .match_subtitles(&request)
+        .with_context(|| "identifying the episode(s) failed")?;
+
+    let matched = match checked_episodes(&match_result, episodes, season, claimed) {
+        Ok(matched) => matched,
+        Err(reason) => return skip(file, &reason),
+    };
+
+    let plan = plan_episode_rename(file, series, season, &matched, imdb_id, embed_imdb_id);
+    let target = plan.target_file(base);
+    if target.exists() && !opts.force {
+        return skip(
+            file,
+            &format!(
+                "destination already exists: {} (use --force to overwrite)",
+                target.display()
+            ),
+        );
+    }
+
+    if opts.dry_run {
+        println!("would rename:");
+        println!("  from: {}", file.display());
+        println!("  to:   {}", target.display());
+    } else {
+        move_file(file, &target).with_context(|| {
+            format!("failed to move {} to {}", file.display(), target.display())
+        })?;
+        println!("renamed:");
+        println!("  from: {}", file.display());
+        println!("  to:   {}", target.display());
+    }
+
+    claimed.extend(match_result.episodes.iter().copied());
+    Ok(true)
+}
+
+/// Reports a skip and returns the `false` outcome.
+fn skip(file: &Path, reason: &str) -> Result<bool> {
+    eprintln!("mntk: skipped {}: {reason}", file.display());
+    Ok(false)
+}
+
+/// Maps a match's episode numbers to `episodes`, keeping the file order
+/// the model reported and dropping repeated claims.
+///
+/// Rejects empty matches, low confidence, numbers the season does not
+/// have, and numbers an earlier file already claimed.
+fn checked_episodes(
+    match_result: &MatchResult,
+    episodes: &[EpisodeInfo],
+    season: u32,
+    claimed: &HashSet<u32>,
+) -> Result<Vec<EpisodeInfo>, String> {
+    if match_result.episodes.is_empty() {
+        return Err("the LLM could not identify any episodes".to_string());
+    }
+    if match_result.confidence < CONFIDENCE_FLOOR {
+        let mut reason = format!("low confidence ({:.0}%)", match_result.confidence * 100.0);
+        if !match_result.reason.is_empty() {
+            reason.push_str(": ");
+            reason.push_str(&match_result.reason);
+        }
+        return Err(reason);
+    }
+
+    let mut matched = Vec::with_capacity(match_result.episodes.len());
+    let mut seen = HashSet::new();
+    for number in &match_result.episodes {
+        // A repeated claim within one match would otherwise produce names
+        // like S01E02E02, which no media server parses correctly.
+        if !seen.insert(*number) {
+            continue;
+        }
+        if claimed.contains(number) {
+            return Err(format!(
+                "episode E{number:02} is already claimed by an earlier file"
+            ));
+        }
+        match episodes.iter().find(|episode| episode.number == *number) {
+            Some(episode) => matched.push(episode.clone()),
+            None => {
+                return Err(format!(
+                    "the LLM claims episode E{number:02}, which season {season} does not have"
+                ));
+            }
+        }
+    }
+    Ok(matched)
+}
+
+/// Extracts the subtitle text of one MKV file.
+///
+/// Prefers an enabled, non-forced text track, then any enabled text
+/// track, then any text track (a forced-only track still beats nothing).
+/// Bitmap-only files are reported as unsupported: OCR is not implemented.
+fn extract_text(file: &Path) -> Result<String> {
+    let tracks = mntk_matroska::list_tracks(file)
+        .with_context(|| format!("failed to read {}", file.display()))?;
+    let track = tracks
+        .iter()
+        .find(|track| track.is_text_subtitle() && track.enabled && !track.forced)
+        .or_else(|| {
+            tracks
+                .iter()
+                .find(|track| track.is_text_subtitle() && track.enabled)
+        })
+        .or_else(|| tracks.iter().find(|track| track.is_text_subtitle()));
+    let Some(track) = track else {
+        if tracks.iter().any(|track| track.is_bitmap_subtitle()) {
+            bail!("only bitmap subtitles (PGS/VobSub) found: OCR is not supported yet");
+        }
+        bail!("no subtitle tracks found");
+    };
+    let subtitles = mntk_matroska::extract_subtitle(file, track.number)
+        .with_context(|| format!("failed to extract subtitle track {}", track.number))?;
+    let text = subtitles.to_plain_text();
+    if text.trim().is_empty() {
+        bail!("subtitle track {} has no text", track.number);
+    }
+    Ok(text)
+}
+
+/// Identifies the series the files belong to.
+fn choose_series(
+    source: &dyn SeriesSource,
+    kind: Source,
+    opts: &TvOpts,
+    files: &[PathBuf],
+    embed_imdb_id: bool,
+) -> Result<SeriesSearchResult> {
+    if is_interactive() {
+        choose_series_interactive(source, kind, opts, files, embed_imdb_id)
+    } else {
+        choose_series_non_interactive(source, opts, files)
+    }
+}
+
+fn choose_series_interactive(
+    source: &dyn SeriesSource,
+    kind: Source,
+    opts: &TvOpts,
+    files: &[PathBuf],
+    embed_imdb_id: bool,
+) -> Result<SeriesSearchResult> {
+    let seed = series_seed(opts, files);
+    let search = |term: &str| -> Result<Vec<SeriesSearchResult>> {
+        source
+            .search_series(term)
+            .with_context(|| format!("search for {term:?} failed"))
+    };
+    match tui::session("tv", &files[0], seed, kind.as_str(), embed_imdb_id, search)? {
+        Some(series) => Ok(series),
+        None => Err(anyhow::Error::new(Interrupted)),
+    }
+}
+
+/// The search term to start with: `--search` wins, `--guess` derives a
+/// term from the first file name, and otherwise the box starts empty —
+/// the file names are never assumed.
+fn series_seed(opts: &TvOpts, files: &[PathBuf]) -> tui::Seed {
+    if let Some(search) = opts
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return tui::Seed::Search(search.to_string());
+    }
+    if opts.guess {
+        // Episode markers are release junk as far as the series search is
+        // concerned: "Show.S01E02.1080p" should search for "Show 1080p".
+        let query = derive_query(&files[0])
+            .map(|query| strip_episode_markers(&query))
+            .filter(|query| !query.is_empty());
+        if let Some(query) = query {
+            return tui::Seed::Guess(query);
+        }
+    }
+    tui::Seed::Empty
+}
+
+/// Drops space-separated episode markers (`S01E02`, `1x02`) from a
+/// derived search term.
+fn strip_episode_markers(query: &str) -> String {
+    query
+        .split(' ')
+        .filter(|token| !token.is_empty() && !is_episode_marker(token))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a single (alphanumeric) token is an episode marker.
+fn is_episode_marker(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if bytes.first() == Some(&b's') {
+        // SxxEyy — up to three episode digits, so E105 still counts.
+        let (season, index) = take_digits(bytes, 1, 2);
+        return season >= 1
+            && index < bytes.len()
+            && bytes[index] == b'e'
+            && complete_marker(bytes, index + 1, 3).is_some();
+    }
+    // NxxEy — a single season digit.
+    let (season, index) = take_digits(bytes, 0, 1);
+    season >= 1
+        && index < bytes.len()
+        && bytes[index] == b'x'
+        && complete_marker(bytes, index + 1, 2).is_some()
+}
+
+/// The episode number of a marker whose digits end exactly at the token's
+/// end; `None` when the token carries more after them.
+fn complete_marker(bytes: &[u8], start: usize, max_digits: usize) -> Option<u32> {
+    let (episode, end) = take_digits(bytes, start, max_digits);
+    (episode >= 1 && end == bytes.len()).then_some(episode)
+}
+
+fn choose_series_non_interactive(
+    source: &dyn SeriesSource,
+    opts: &TvOpts,
+    files: &[PathBuf],
+) -> Result<SeriesSearchResult> {
+    let query = series_seed(opts, files)
+        .term()
+        .ok_or_else(|| {
+            anyhow!(
+                "no TTY detected: pass --search <TITLE>, or --guess to derive a term from the file names"
+            )
+        })?
+        .to_string();
+    let results = source.search_series(&query)?;
+    if results.is_empty() {
+        bail!("no results for {query:?}");
+    }
+    if let Some(selected) = opts.select {
+        let series = selected
+            .checked_sub(1)
+            .and_then(|index| results.get(index as usize))
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "--select {selected} is out of range: {} results are available",
+                    results.len()
+                )
+            })?;
+        return Ok(series);
+    }
+    if results.len() == 1 {
+        return Ok(results.into_iter().next().expect("len is 1"));
+    }
+    let mut message = format!(
+        "{} results for {query:?}; pass --select N to pick one without a TTY:",
+        results.len()
+    );
+    for (index, series) in results.iter().enumerate() {
+        message.push_str(&format!("\n  {}. {}", index + 1, series.label()));
+    }
+    bail!("{message}")
+}
+
+/// Resolves the season: `--season` wins; otherwise a terminal prompts for
+/// it (prefilled from an `Sxx` hint in the file names), and a non-
+/// interactive session falls back to the hint or fails.
+fn choose_season(opts: &TvOpts, files: &[PathBuf]) -> Result<u32> {
+    if let Some(season) = opts.season {
+        return Ok(season);
+    }
+    let hint = files.iter().find_map(|file| season_hint(file));
+    if is_interactive() {
+        return match tui::prompt_season(&files[0], hint)? {
+            Some(season) => Ok(season),
+            None => Err(anyhow::Error::new(Interrupted)),
+        };
+    }
+    hint.ok_or_else(|| anyhow!("no TTY detected: pass --season N"))
+}
+
+/// The season number suggested by a file name, if it carries one: `S02E05`
+/// or `1x02` style markers.
+fn season_hint(file: &Path) -> Option<u32> {
+    let stem = file.file_stem()?.to_string_lossy();
+    let bytes = stem.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        // SxxEyy — the marker must stand alone, not sit inside a word.
+        let standalone = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+        if standalone && (bytes[index] | 0x20) == b's' {
+            let (season, next) = take_digits(bytes, index + 1, 2);
+            if season >= 1 && next < bytes.len() && (bytes[next] | 0x20) == b'e' {
+                let (episode, _) = take_digits(bytes, next + 1, 2);
+                if episode >= 1 {
+                    return Some(season);
+                }
+            }
+        }
+        // NxxEy shorthand: a single season digit, "x", then the episode.
+        // The digit must stand alone and be non-zero, and the episode
+        // must end the token — that keeps resolution markers like
+        // 1080x1920 or 4096x2160 out of the hint.
+        if bytes[index].is_ascii_digit()
+            && bytes[index] != b'0'
+            && (index == 0 || !bytes[index - 1].is_ascii_alphanumeric())
+            && index + 1 < bytes.len()
+            && (bytes[index + 1] | 0x20) == b'x'
+        {
+            let (episode, next) = take_digits(bytes, index + 2, 2);
+            let ends_token = next == bytes.len() || !bytes[next].is_ascii_alphanumeric();
+            if episode >= 1 && ends_token {
+                return Some(u32::from(bytes[index] - b'0'));
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Reads up to `max` ASCII digits starting at `start`. Returns the value
+/// (zero when there are no digits) and the index just past them.
+fn take_digits(bytes: &[u8], start: usize, max: usize) -> (u32, usize) {
+    let mut value = 0;
+    let mut index = start;
+    let mut digits = 0;
+    while index < bytes.len() && bytes[index].is_ascii_digit() && digits < max {
+        value = value * 10 + u32::from(bytes[index] - b'0');
+        index += 1;
+        digits += 1;
+    }
+    (value, index)
+}
+
+/// Builds the LLM matcher from CLI flags, environment, and config, in
+/// that precedence. The endpoint and model are required — mntk has no
+/// default endpoint. The API key is optional: local endpoints need no
+/// auth.
+fn build_matcher(opts: &TvOpts, config: &Config) -> Result<LlmMatcher> {
+    let env_base_url = config::llm_base_url_from_env();
+    let env_model = config::llm_model_from_env();
+    let env_api_key = config::llm_api_key_from_env();
+    let base_url = first_set([
+        opts.llm_base_url.as_deref(),
+        env_base_url.as_deref(),
+        config.llm.base_url.as_deref(),
+    ])
+    .ok_or_else(|| {
+        anyhow!(
+            "no LLM endpoint configured: set {LLM_BASE_URL_ENV}, pass --llm-base-url, or add llm.base_url to the config file"
+        )
+    })?;
+    let model = first_set([
+        opts.llm_model.as_deref(),
+        env_model.as_deref(),
+        config.llm.model.as_deref(),
+    ])
+    .ok_or_else(|| {
+        anyhow!(
+            "no LLM model configured: set {LLM_MODEL_ENV}, pass --llm-model, or add llm.model to the config file"
+        )
+    })?;
+    let api_key = first_set([
+        opts.llm_api_key.as_deref(),
+        env_api_key.as_deref(),
+        config.llm.api_key.as_deref(),
+    ]);
+    Ok(LlmMatcher::new(base_url, model, api_key))
+}
+
+/// The first non-blank value, for the CLI > env > config precedence.
+fn first_set(values: [Option<&str>; 3]) -> Option<String> {
+    values
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Collects the MKV files to process: each path is either a file (which
+/// must be an MKV) or a directory (scanned recursively; non-MKV files are
+/// ignored).
+fn collect_mkv_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            collect_mkv_dir(path, &mut files)?;
+        } else if !path.exists() {
+            bail!("file not found: {}", path.display());
+        } else if is_mkv(path) {
+            if path.is_file() {
+                files.push(path.clone());
+            } else {
+                bail!("not a regular file: {}", path.display());
+            }
+        } else {
+            bail!(
+                "not an MKV file (only Matroska is supported): {}",
+                path.display()
+            );
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn collect_mkv_dir(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    let entries = std::fs::read_dir(dir)
+        .with_context(|| format!("failed to read directory {}", dir.display()))?;
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect_mkv_dir(&path, files)?;
+        } else if is_mkv(&path) {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn is_mkv(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn episode(number: u32) -> EpisodeInfo {
+        EpisodeInfo {
+            season: 1,
+            number,
+            title: Some(format!("Episode {number}")),
+            plot: None,
+            runtime_minutes: None,
+        }
+    }
+
+    fn match_result(episodes: Vec<u32>, confidence: f64) -> MatchResult {
+        MatchResult {
+            episodes,
+            confidence,
+            reason: String::new(),
+        }
+    }
+
+    fn tv_opts(search: Option<&str>, guess: bool) -> TvOpts {
+        TvOpts {
+            files: Vec::new(),
+            search: search.map(str::to_string),
+            guess,
+            select: None,
+            season: None,
+            dry_run: false,
+            force: false,
+            no_imdb_id: false,
+            llm_base_url: None,
+            llm_model: None,
+            llm_api_key: None,
+            subtitle_chars: mntk_matcher_llm::DEFAULT_SUBTITLE_CHAR_CAP,
+        }
+    }
+
+    #[test]
+    fn season_hint_reads_sxxeyy_markers() {
+        assert_eq!(season_hint(Path::new("Show.S02E05.1080p.mkv")), Some(2));
+        assert_eq!(season_hint(Path::new("show s1e1 remux.mkv")), Some(1));
+        assert_eq!(season_hint(Path::new("S12E03 finale.mkv")), Some(12));
+    }
+
+    #[test]
+    fn season_hint_reads_digit_x_digit_markers() {
+        assert_eq!(season_hint(Path::new("Show - 3x07.mkv")), Some(3));
+        assert_eq!(season_hint(Path::new("show.9x01.mkv")), Some(9));
+    }
+
+    #[test]
+    fn season_hint_ignores_non_markers() {
+        assert_eq!(season_hint(Path::new("Some Show.mkv")), None);
+        // "Season" starts with S but has no digits after it.
+        assert_eq!(season_hint(Path::new("Season Finale.mkv")), None);
+        // A zero season is not a season.
+        assert_eq!(season_hint(Path::new("S0E1.mkv")), None);
+        // The marker must stand alone: "Xs2e9" is not a show.
+        assert_eq!(season_hint(Path::new("Xs2e9.mkv")), None);
+    }
+
+    #[test]
+    fn season_hint_ignores_resolution_markers() {
+        // 1080x1920 and friends must not masquerade as NxxEy markers.
+        assert_eq!(season_hint(Path::new("Show.1080x1920.S01E02.mkv")), Some(1));
+        assert_eq!(season_hint(Path::new("Show.1920x1080.S02E01.mkv")), Some(2));
+        assert_eq!(season_hint(Path::new("Show.1080x1920.mkv")), None);
+        assert_eq!(season_hint(Path::new("Show.4096x2160.S01E02.mkv")), Some(1));
+        assert_eq!(season_hint(Path::new("Show.4096x2160.mkv")), None);
+        // …while genuine markers still work.
+        assert_eq!(season_hint(Path::new("Show.1x02.mkv")), Some(1));
+        assert_eq!(season_hint(Path::new("Show - 3x07.mkv")), Some(3));
+    }
+
+    #[test]
+    fn episode_markers_are_stripped_from_guesses() {
+        assert_eq!(strip_episode_markers("Show S01E02 1080p"), "Show 1080p");
+        assert_eq!(strip_episode_markers("Show s1e1"), "Show");
+        assert_eq!(strip_episode_markers("Show 1x02 x264"), "Show x264");
+        // Three-digit episode numbers count as markers too.
+        assert_eq!(strip_episode_markers("Show S01E105"), "Show");
+        // Non-markers survive, including near-misses.
+        assert_eq!(strip_episode_markers("Show 1080p x264"), "Show 1080p x264");
+        assert_eq!(strip_episode_markers("S01"), "S01");
+        assert_eq!(strip_episode_markers("1x264"), "1x264");
+        assert_eq!(strip_episode_markers("S01E02"), "");
+    }
+
+    #[test]
+    fn series_seed_guess_drops_episode_markers() {
+        let opts = tv_opts(None, true);
+        let files = [PathBuf::from("Breaking.Bad.S01E02.1080p.mkv")];
+        assert_eq!(
+            series_seed(&opts, &files),
+            tui::Seed::Guess("Breaking Bad 1080p".to_string())
+        );
+
+        // A file name that is nothing but markers guesses nothing.
+        let files = [PathBuf::from("S01E02.mkv")];
+        assert_eq!(series_seed(&opts, &files), tui::Seed::Empty);
+    }
+
+    #[test]
+    fn checked_episodes_maps_numbers_to_episodes() {
+        let episodes = vec![episode(1), episode(2), episode(3)];
+        let matched = checked_episodes(
+            &match_result(vec![2, 3], 0.9),
+            &episodes,
+            1,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            matched.iter().map(|e| e.number).collect::<Vec<_>>(),
+            vec![2, 3],
+            "the file order the model reported is kept"
+        );
+    }
+
+    #[test]
+    fn checked_episodes_rejects_low_confidence() {
+        let episodes = vec![episode(1)];
+        let error = checked_episodes(&match_result(vec![1], 0.2), &episodes, 1, &HashSet::new())
+            .unwrap_err();
+        assert!(error.contains("low confidence"), "{error}");
+    }
+
+    #[test]
+    fn checked_episodes_rejects_empty_and_unknown_claims() {
+        let episodes = vec![episode(1)];
+        let error = checked_episodes(&match_result(vec![], 0.9), &episodes, 1, &HashSet::new())
+            .unwrap_err();
+        assert!(error.contains("could not identify"), "{error}");
+
+        let error = checked_episodes(&match_result(vec![99], 0.9), &episodes, 4, &HashSet::new())
+            .unwrap_err();
+        assert!(error.contains("E99"), "{error}");
+        assert!(error.contains("season 4"), "{error}");
+    }
+
+    #[test]
+    fn checked_episodes_rejects_claimed_numbers() {
+        let episodes = vec![episode(1), episode(2)];
+        let mut claimed = HashSet::new();
+        claimed.insert(1);
+        let error =
+            checked_episodes(&match_result(vec![1, 2], 0.9), &episodes, 1, &claimed).unwrap_err();
+        assert!(error.contains("claimed"), "{error}");
+    }
+
+    #[test]
+    fn checked_episodes_drops_repeated_claims() {
+        let episodes = vec![episode(1), episode(2), episode(3)];
+        let matched = checked_episodes(
+            &match_result(vec![2, 2, 3], 0.9),
+            &episodes,
+            1,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            matched.iter().map(|e| e.number).collect::<Vec<_>>(),
+            vec![2, 3],
+            "a repeated claim must not produce an S01E02E02 name"
+        );
+    }
+
+    #[test]
+    fn first_set_prefers_the_first_present_value() {
+        assert_eq!(
+            first_set([Some("cli"), Some("env"), None]).as_deref(),
+            Some("cli")
+        );
+        assert_eq!(
+            first_set([None, Some("env"), Some("cfg")]).as_deref(),
+            Some("env")
+        );
+        // Blank values count as unset.
+        assert_eq!(
+            first_set([Some("  "), None, Some("cfg")]).as_deref(),
+            Some("cfg")
+        );
+        assert_eq!(first_set([None, None, None]), None);
+    }
+
+    #[test]
+    fn collect_finds_mkv_files_recursively() {
+        let dir = std::env::temp_dir().join(format!("mntk-tv-collect-{}", std::process::id()));
+        let nested = dir.join("season 01");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(dir.join("a.mkv"), b"").unwrap();
+        std::fs::write(nested.join("b.MKV"), b"").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"").unwrap();
+
+        let files = collect_mkv_files(std::slice::from_ref(&dir)).unwrap();
+        let names: Vec<String> = files
+            .iter()
+            .map(|file| file.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.mkv", "b.MKV"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_rejects_non_mkv_and_missing_files() {
+        // A file that exists but is not an MKV.
+        let dir = std::env::temp_dir().join(format!("mntk-tv-collect2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, b"").unwrap();
+        let error = collect_mkv_files(&[notes]).unwrap_err();
+        assert!(error.to_string().contains("not an MKV"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Missing paths are "not found", whatever their extension.
+        let error = collect_mkv_files(&[PathBuf::from("/nonexistent/mntk/nope.mkv")]).unwrap_err();
+        assert!(error.to_string().contains("not found"), "{error}");
+        let error = collect_mkv_files(&[PathBuf::from("/nonexistent/mntk/nope.txt")]).unwrap_err();
+        assert!(error.to_string().contains("not found"), "{error}");
+    }
+
+    #[test]
+    fn is_mkv_is_case_insensitive() {
+        assert!(is_mkv(Path::new("a.mkv")));
+        assert!(is_mkv(Path::new("a.MKV")));
+        assert!(is_mkv(Path::new("a.MkV")));
+        assert!(!is_mkv(Path::new("a.avi")));
+        assert!(!is_mkv(Path::new("mkv")));
+    }
+}

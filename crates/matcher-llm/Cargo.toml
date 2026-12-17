@@ -1,0 +1,11 @@
+[package]
+name = "mntk-matcher-llm"
+description = "Local LLM subtitle-to-episode matcher for mntk (OpenAI-compatible endpoints)"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mntk-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -4,7 +4,9 @@
 
 mod cli;
 mod movie;
+mod sources;
 mod tui;
+mod tv;
 
 use std::process::ExitCode;
 
@@ -28,6 +30,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Movie(opts) => movie::run(opts, cli.global),
+        Command::Tv(opts) => tv::run(opts, cli.global),
     }
 }
 
@@ -40,6 +43,18 @@ mod tests {
         let cli = Cli::parse_from(["mntk", "movie", "/nonexistent/nope.mkv"]);
         let error = run(cli).expect_err("missing file must fail");
         assert!(error.to_string().contains("file not found"), "{error}");
+    }
+
+    #[test]
+    fn tv_over_an_empty_directory_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("mntk-tv-main-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cli = Cli::parse_from(["mntk", "tv", dir.to_str().unwrap()]);
+        let error = run(cli).expect_err("an empty directory must fail");
+        assert!(error.to_string().contains("no .mkv files"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

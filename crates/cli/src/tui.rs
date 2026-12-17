@@ -11,8 +11,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use mntk_core::naming::plan_rename;
-use mntk_core::source::MovieSearchResult;
+use mntk_core::naming::{plan_rename, series_dir_name};
+use mntk_core::source::{MovieSearchResult, SeriesSearchResult};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -26,6 +26,21 @@ const POLL: Duration = Duration::from_millis(100);
 const SEARCH_AGAIN: &str = "Search again…";
 /// Shown in the input box while it is empty.
 const PLACEHOLDER: &str = "type a title…";
+
+/// The display strings of an input screen, so `render_input` stays a
+/// single function for the search and season boxes.
+struct InputScreen<'a> {
+    /// The command name in the title bar ("movie", "tv").
+    kind: &'a str,
+    /// The step shown on the right of the title bar.
+    step: &'a str,
+    /// The input field's title.
+    field_title: &'a str,
+    /// The footer's Enter action.
+    enter_action: &'a str,
+    /// Shown in the field while it is empty.
+    placeholder: &'a str,
+}
 
 /// The color scheme shared by every screen.
 mod theme {
@@ -79,44 +94,125 @@ impl Seed {
     }
 }
 
+/// A search result the picker can show and select.
+///
+/// Implemented for [`MovieSearchResult`] and [`SeriesSearchResult`], so one
+/// session loop serves both the `movie` and `tv` commands.
+pub trait Choice: Clone {
+    /// A human-readable label: `Title (Year) - id`.
+    fn label(&self) -> String;
+
+    /// The menu-row pieces: the title with year (left), and the id for the
+    /// right margin.
+    fn row(&self) -> (String, String);
+
+    /// A one-line preview of what picking this result would produce for
+    /// `file`.
+    fn preview(&self, file: &Path, embed_imdb_id: bool) -> String;
+}
+
+impl Choice for MovieSearchResult {
+    fn label(&self) -> String {
+        format!("{} ({}) - {}", self.title, year_or_na(self.year), self.id)
+    }
+
+    fn row(&self) -> (String, String) {
+        (
+            format!("  {} ({})", self.title, year_or_na(self.year)),
+            format!("  {}", self.id),
+        )
+    }
+
+    fn preview(&self, file: &Path, embed_imdb_id: bool) -> String {
+        let plan = plan_rename(file, self, embed_imdb_id);
+        format!("{}/{}", plan.dir_name, plan.file_name)
+    }
+}
+
+impl Choice for SeriesSearchResult {
+    fn label(&self) -> String {
+        format!("{} ({}) - {}", self.title, year_or_na(self.year), self.id)
+    }
+
+    fn row(&self) -> (String, String) {
+        (
+            format!("  {} ({})", self.title, year_or_na(self.year)),
+            format!("  {}", self.id),
+        )
+    }
+
+    fn preview(&self, _file: &Path, _embed_imdb_id: bool) -> String {
+        // The season is chosen after the series, so only the show
+        // directory is knowable here.
+        format!("{}/", series_dir_name(self))
+    }
+}
+
+fn year_or_na(year: Option<u16>) -> String {
+    year.map(|year| year.to_string())
+        .unwrap_or_else(|| "N/A".to_string())
+}
+
 /// Runs the interactive session: ask for a search term, show the results as
-/// a menu, and repeat until the user picks a movie or quits.
+/// a menu, and repeat until the user picks a result or quits.
 ///
 /// `search` is called with each accepted term; its errors are shown to the
 /// user, who can then retry or quit. `file` and `embed_imdb_id` feed the
 /// rename preview shown for each candidate. Returns the chosen result, or
 /// `None` if the user quit (Esc or Ctrl+C).
-pub fn session(
+pub fn session<R: Choice>(
+    kind: &str,
     file: &Path,
     seed: Seed,
     source_name: &str,
     embed_imdb_id: bool,
-    search: impl Fn(&str) -> Result<Vec<MovieSearchResult>>,
-) -> Result<Option<MovieSearchResult>> {
+    search: impl Fn(&str) -> Result<Vec<R>>,
+) -> Result<Option<R>> {
     let terminal = ratatui::try_init().context("failed to initialize the terminal")?;
-    let result = run_session(terminal, file, seed, source_name, embed_imdb_id, &search);
+    let result = run_session(
+        terminal,
+        kind,
+        file,
+        seed,
+        source_name,
+        embed_imdb_id,
+        &search,
+    );
     ratatui::try_restore().context("failed to restore the terminal")?;
     result
 }
 
-fn run_session(
+fn run_session<R: Choice>(
     mut terminal: DefaultTerminal,
+    kind: &str,
     file: &Path,
     seed: Seed,
     source_name: &str,
     embed_imdb_id: bool,
-    search: &dyn Fn(&str) -> Result<Vec<MovieSearchResult>>,
-) -> Result<Option<MovieSearchResult>> {
+    search: &dyn Fn(&str) -> Result<Vec<R>>,
+) -> Result<Option<R>> {
     let mut screen = Screen::Input(Input::from_seed(&seed));
+    let input_screen = InputScreen {
+        kind,
+        step: "1/2 search",
+        field_title: " search term ",
+        enter_action: "  search",
+        placeholder: PLACEHOLDER,
+    };
 
     loop {
         match &screen {
-            Screen::Input(input) => terminal.draw(|frame| render_input(frame, file, input))?,
-            Screen::Searching { term } => terminal.draw(|frame| render_searching(frame, term))?,
-            Screen::Menu(menu) => {
-                terminal.draw(|frame| render_menu(frame, menu, source_name, file, embed_imdb_id))?
+            Screen::Input(input) => {
+                terminal.draw(|frame| render_input(frame, file, input, &input_screen))?
             }
-            Screen::Message(message) => terminal.draw(|frame| render_message(frame, message))?,
+            Screen::Searching { term } => {
+                terminal.draw(|frame| render_searching(frame, kind, term))?
+            }
+            Screen::Menu(menu) => terminal
+                .draw(|frame| render_menu(frame, menu, kind, source_name, file, embed_imdb_id))?,
+            Screen::Message(message) => {
+                terminal.draw(|frame| render_message(frame, kind, message))?
+            }
         };
 
         if let Screen::Searching { term } = &screen {
@@ -158,13 +254,82 @@ fn run_session(
     }
 }
 
-enum Screen {
+/// Asks for the season number in an interactive session.
+///
+/// The input box is prefilled with `hint` (the `Sxx` marker found in the
+/// file names, if any) or `1`. Returns the chosen season, or `None` if the
+/// user quit (Esc or Ctrl+C).
+pub fn prompt_season(file: &Path, hint: Option<u32>) -> Result<Option<u32>> {
+    let terminal = ratatui::try_init().context("failed to initialize the terminal")?;
+    let result = run_season_prompt(terminal, file, hint);
+    ratatui::try_restore().context("failed to restore the terminal")?;
+    result
+}
+
+fn run_season_prompt(
+    mut terminal: DefaultTerminal,
+    file: &Path,
+    hint: Option<u32>,
+) -> Result<Option<u32>> {
+    let text = hint
+        .map(|hint| hint.to_string())
+        .unwrap_or_else(|| "1".to_string());
+    let mut input = Input {
+        cursor: text.chars().count(),
+        buffer: text.chars().collect(),
+        status: None,
+        note: hint
+            .map(|_| "season guessed from the file name — edit as needed")
+            .filter(|_| text != "1"),
+    };
+    let screen = InputScreen {
+        kind: "tv",
+        step: "season",
+        field_title: " season ",
+        enter_action: "  confirm",
+        placeholder: "type a season number…",
+    };
+
+    loop {
+        terminal.draw(|frame| render_input(frame, file, &input, &screen))?;
+
+        match next_event()? {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                if is_quit(key.code, key.modifiers) {
+                    return Ok(None);
+                }
+                if let Some(term) =
+                    edit_input(&mut input, key.code, key.modifiers, "enter a season number")
+                {
+                    match parse_season(&term) {
+                        Some(season) => return Ok(Some(season)),
+                        None => {
+                            input.status = Some("enter a season number (1 or higher)".to_string());
+                        }
+                    }
+                }
+            }
+            // Resizes and other events are picked up by the next redraw.
+            _ => {}
+        }
+    }
+}
+
+/// Parses an entered season: a positive integer, nothing else.
+fn parse_season(term: &str) -> Option<u32> {
+    term.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|season| *season >= 1)
+}
+
+enum Screen<R> {
     Input(Input),
     /// A term was accepted; the search is in flight.
     Searching {
         term: String,
     },
-    Menu(Menu),
+    Menu(Menu<R>),
     Message(Message),
 }
 
@@ -200,10 +365,10 @@ impl Input {
     }
 }
 
-struct Menu {
+struct Menu<R> {
     /// The term that produced these results; prefills the box on retry.
     term: String,
-    results: Vec<MovieSearchResult>,
+    results: Vec<R>,
     /// Index into `results`, or `results.len()` for "Search again…".
     selection: usize,
 }
@@ -223,7 +388,7 @@ struct Message {
     detail: Option<String>,
 }
 
-enum KeyOutcome {
+enum KeyOutcome<R> {
     /// Nothing to do; keep the current screen.
     Stay,
     /// The user wants to leave the session.
@@ -232,8 +397,8 @@ enum KeyOutcome {
     Search(String),
     /// Back to the input box, prefilled with this term.
     Retry(String),
-    /// The user picked a movie.
-    Chosen(MovieSearchResult),
+    /// The user picked a result.
+    Chosen(R),
 }
 
 fn is_quit(code: KeyCode, modifiers: KeyModifiers) -> bool {
@@ -241,47 +406,64 @@ fn is_quit(code: KeyCode, modifiers: KeyModifiers) -> bool {
         || (matches!(code, KeyCode::Char('c')) && modifiers.contains(KeyModifiers::CONTROL))
 }
 
-fn handle_key(
-    screen: &mut Screen,
+/// Applies one key to the input box. Returns `Some(term)` when Enter
+/// accepted a non-empty term; `empty_message` is the feedback for an empty
+/// one.
+fn edit_input(
+    input: &mut Input,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    empty_message: &str,
+) -> Option<String> {
+    match code {
+        KeyCode::Char(c) if !modifiers.contains(KeyModifiers::CONTROL) => {
+            input.buffer.insert(input.cursor, c);
+            input.cursor += 1;
+            input.status = None;
+        }
+        KeyCode::Char('a') if modifiers.contains(KeyModifiers::CONTROL) => input.cursor = 0,
+        KeyCode::Char('e') if modifiers.contains(KeyModifiers::CONTROL) => {
+            input.cursor = input.buffer.len()
+        }
+        KeyCode::Backspace if input.cursor > 0 => {
+            input.cursor -= 1;
+            input.buffer.remove(input.cursor);
+        }
+        KeyCode::Delete if input.cursor < input.buffer.len() => {
+            input.buffer.remove(input.cursor);
+        }
+        KeyCode::Left => input.cursor = input.cursor.saturating_sub(1),
+        KeyCode::Right => input.cursor = (input.cursor + 1).min(input.buffer.len()),
+        KeyCode::Home => input.cursor = 0,
+        KeyCode::End => input.cursor = input.buffer.len(),
+        KeyCode::Enter => {
+            let term: String = input.buffer.iter().collect::<String>().trim().to_string();
+            if term.is_empty() {
+                input.status = Some(empty_message.to_string());
+                return None;
+            }
+            return Some(term);
+        }
+        _ => {}
+    }
+    None
+}
+
+fn handle_key<R: Clone>(
+    screen: &mut Screen<R>,
     code: KeyCode,
     modifiers: KeyModifiers,
     page: usize,
-) -> KeyOutcome {
+) -> KeyOutcome<R> {
     if is_quit(code, modifiers) {
         return KeyOutcome::Quit;
     }
     match screen {
-        Screen::Input(input) => match code {
-            KeyCode::Char(c) if !modifiers.contains(KeyModifiers::CONTROL) => {
-                input.buffer.insert(input.cursor, c);
-                input.cursor += 1;
-                input.status = None;
+        Screen::Input(input) => {
+            if let Some(term) = edit_input(input, code, modifiers, "enter a search term") {
+                return KeyOutcome::Search(term);
             }
-            KeyCode::Char('a') if modifiers.contains(KeyModifiers::CONTROL) => input.cursor = 0,
-            KeyCode::Char('e') if modifiers.contains(KeyModifiers::CONTROL) => {
-                input.cursor = input.buffer.len()
-            }
-            KeyCode::Backspace if input.cursor > 0 => {
-                input.cursor -= 1;
-                input.buffer.remove(input.cursor);
-            }
-            KeyCode::Delete if input.cursor < input.buffer.len() => {
-                input.buffer.remove(input.cursor);
-            }
-            KeyCode::Left => input.cursor = input.cursor.saturating_sub(1),
-            KeyCode::Right => input.cursor = (input.cursor + 1).min(input.buffer.len()),
-            KeyCode::Home => input.cursor = 0,
-            KeyCode::End => input.cursor = input.buffer.len(),
-            KeyCode::Enter => {
-                let term: String = input.buffer.iter().collect::<String>().trim().to_string();
-                if term.is_empty() {
-                    input.status = Some("enter a search term".to_string());
-                } else {
-                    return KeyOutcome::Search(term);
-                }
-            }
-            _ => {}
-        },
+        }
         Screen::Menu(menu) => match code {
             KeyCode::Up => {
                 let total = menu.results.len() + 1;
@@ -323,15 +505,6 @@ fn handle_key(
     KeyOutcome::Stay
 }
 
-/// A human-readable label for a result: `Title (Year) - id`.
-pub fn label(result: &MovieSearchResult) -> String {
-    let year = result
-        .year
-        .map(|year| year.to_string())
-        .unwrap_or_else(|| "N/A".to_string());
-    format!("{} ({year}) - {}", result.title, result.id)
-}
-
 /// The centered dialog frame for the given terminal area.
 ///
 /// The dialog is capped so it floats in the middle of large terminals, and
@@ -351,9 +524,9 @@ fn dialog_area(outer: Rect) -> Rect {
     }
 }
 
-/// The dialog border with a title bar: the tool name on the left, the
-/// current step on the right.
-fn title_block(step: &str) -> Block<'static> {
+/// The dialog border with a title bar: the tool name and command on the
+/// left, the current step on the right.
+fn title_block(kind: &str, step: &str) -> Block<'static> {
     let bar = Style::default()
         .bg(theme::TITLE_BG)
         .fg(theme::TITLE_FG)
@@ -363,7 +536,7 @@ fn title_block(step: &str) -> Block<'static> {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme::SECONDARY))
         .title_style(theme::TITLE_BG)
-        .title_top(Line::from(Span::styled(" mntk · movie ", bar)).left_aligned())
+        .title_top(Line::from(Span::styled(format!(" mntk · {kind} "), bar)).left_aligned())
         .title_top(Line::from(Span::styled(format!(" {step} "), bar)).right_aligned())
 }
 
@@ -391,9 +564,9 @@ fn selected_style() -> Style {
         .bold()
 }
 
-fn render_input(frame: &mut Frame, file: &Path, input: &Input) {
+fn render_input(frame: &mut Frame, file: &Path, input: &Input, screen: &InputScreen<'_>) {
     let area = dialog_area(frame.area());
-    let block = title_block("1/2 search");
+    let block = title_block(screen.kind, screen.step);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -421,7 +594,7 @@ fn render_input(frame: &mut Frame, file: &Path, input: &Input) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme::ACCENT))
         .title(Span::styled(
-            " search term ",
+            screen.field_title,
             Style::default().fg(theme::SECONDARY),
         ));
     let field_inner = field.inner(regions[1]);
@@ -432,7 +605,7 @@ fn render_input(frame: &mut Frame, file: &Path, input: &Input) {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(" ", cursor_style()),
-                Span::styled(PLACEHOLDER, Style::default().fg(theme::MUTED)),
+                Span::styled(screen.placeholder, Style::default().fg(theme::MUTED)),
             ])),
             field_inner,
         );
@@ -466,20 +639,24 @@ fn render_input(frame: &mut Frame, file: &Path, input: &Input) {
     }
 
     frame.render_widget(
-        Paragraph::new(hint_bar(&[("Enter", "  search"), ("Esc", "  quit")])),
+        Paragraph::new(hint_bar(&[
+            ("Enter", screen.enter_action),
+            ("Esc", "  quit"),
+        ])),
         regions[3],
     );
 }
 
-fn render_menu(
+fn render_menu<R: Choice>(
     frame: &mut Frame,
-    menu: &Menu,
+    menu: &Menu<R>,
+    kind: &str,
     source_name: &str,
     file: &Path,
     embed_imdb_id: bool,
 ) {
     let area = dialog_area(frame.area());
-    let block = title_block("2/2 pick");
+    let block = title_block(kind, "2/2 pick");
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -515,7 +692,17 @@ fn render_menu(
         .results
         .iter()
         .enumerate()
-        .map(|(index, result)| result_row(width, index + 1, count, result, index == menu.selection))
+        .map(|(index, result)| {
+            let (title, id) = result.row();
+            result_row(
+                width,
+                index + 1,
+                count,
+                &title,
+                &id,
+                index == menu.selection,
+            )
+        })
         .collect();
     lines.push(separator_line(width));
     lines.push(search_again_line(width, menu.selection == count));
@@ -543,9 +730,9 @@ fn render_menu(
     );
 }
 
-fn render_message(frame: &mut Frame, message: &Message) {
+fn render_message(frame: &mut Frame, kind: &str, message: &Message) {
     let area = dialog_area(frame.area());
-    let block = title_block("2/2 pick");
+    let block = title_block(kind, "2/2 pick");
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -588,9 +775,9 @@ fn render_message(frame: &mut Frame, message: &Message) {
     );
 }
 
-fn render_searching(frame: &mut Frame, term: &str) {
+fn render_searching(frame: &mut Frame, kind: &str, term: &str) {
     let area = dialog_area(frame.area());
-    let block = title_block("2/2 pick");
+    let block = title_block(kind, "2/2 pick");
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -607,7 +794,13 @@ fn render_searching(frame: &mut Frame, term: &str) {
 /// The rename plan for the highlighted result, in a stable box so the list
 /// above does not shift as the selection moves between a result and
 /// "Search again…".
-fn render_preview(frame: &mut Frame, area: Rect, menu: &Menu, file: &Path, embed_imdb_id: bool) {
+fn render_preview<R: Choice>(
+    frame: &mut Frame,
+    area: Rect,
+    menu: &Menu<R>,
+    file: &Path,
+    embed_imdb_id: bool,
+) {
     let panel = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -620,8 +813,7 @@ fn render_preview(frame: &mut Frame, area: Rect, menu: &Menu, file: &Path, embed
     frame.render_widget(panel, area);
 
     if let Some(result) = menu.results.get(menu.selection) {
-        let plan = plan_rename(file, result, embed_imdb_id);
-        let target = format!("{}/{}", plan.dir_name, plan.file_name);
+        let target = result.preview(file, embed_imdb_id);
         let budget = inner.width.saturating_sub(4) as usize;
         frame.render_widget(
             Paragraph::new(Line::from(vec![
@@ -647,16 +839,12 @@ fn result_row(
     width: usize,
     index: usize,
     count: usize,
-    result: &MovieSearchResult,
+    title: &str,
+    id: &str,
     selected: bool,
 ) -> Line<'static> {
     let idx = format!("  {:>w$}", index, w = count.to_string().len());
-    let year = result
-        .year
-        .map(|year| year.to_string())
-        .unwrap_or_else(|| "N/A".to_string());
-    let title = format!("  {} ({year})", result.title);
-    let right = truncate(&format!("  {}", result.id), width);
+    let right = truncate(id, width);
     let main_budget = width.saturating_sub(right.chars().count());
     let full = format!("{idx}{title}");
     let truncated = full.chars().count() > main_budget;
@@ -820,13 +1008,61 @@ mod tests {
         }
     }
 
+    fn series(title: &str, id: &str, year: Option<u16>) -> SeriesSearchResult {
+        SeriesSearchResult {
+            id: SourceId::new(id),
+            imdb_id: None,
+            title: title.to_string(),
+            year,
+        }
+    }
+
     #[test]
     fn label_shows_title_year_and_id() {
-        let formatted = label(&result("The Matrix", "tt0133093", Some(1999)));
-        assert_eq!(formatted, "The Matrix (1999) - tt0133093");
+        assert_eq!(
+            result("The Matrix", "tt0133093", Some(1999)).label(),
+            "The Matrix (1999) - tt0133093"
+        );
+        assert_eq!(
+            result("Mystery", "tt0000001", None).label(),
+            "Mystery (N/A) - tt0000001"
+        );
+    }
 
-        let formatted = label(&result("Mystery", "tt0000001", None));
-        assert_eq!(formatted, "Mystery (N/A) - tt0000001");
+    #[test]
+    fn series_results_label_and_preview_like_movies() {
+        let show = series("Breaking Bad", "533", Some(2008));
+        assert_eq!(show.label(), "Breaking Bad (2008) - 533");
+
+        let (title, id) = show.row();
+        assert_eq!(title, "  Breaking Bad (2008)");
+        assert_eq!(id, "  533");
+
+        // The season is not knowable yet, so the preview stops at the
+        // show directory.
+        assert_eq!(
+            show.preview(Path::new("file.mkv"), true),
+            "Breaking Bad (2008)/"
+        );
+    }
+
+    #[test]
+    fn movie_preview_is_the_rename_target() {
+        let plan =
+            result("The Matrix", "tt0133093", Some(1999)).preview(Path::new("movie.mkv"), true);
+        assert_eq!(
+            plan,
+            "The Matrix (1999)/The Matrix (1999) [imdbid-tt0133093].mkv"
+        );
+    }
+
+    #[test]
+    fn parse_season_accepts_only_positive_integers() {
+        assert_eq!(parse_season("3"), Some(3));
+        assert_eq!(parse_season(" 12 "), Some(12));
+        assert_eq!(parse_season("0"), None);
+        assert_eq!(parse_season(""), None);
+        assert_eq!(parse_season("two"), None);
     }
 
     #[test]
@@ -899,9 +1135,10 @@ mod tests {
             "tt0133093",
             Some(1999),
         );
+        let (title, id) = long.row();
         for width in [60usize, 40, 24, 12, 6] {
             for selected in [false, true] {
-                let line = result_row(width, 1, 3, &long, selected);
+                let line = result_row(width, 1, 3, &title, &id, selected);
                 let total: usize = line
                     .spans
                     .iter()
@@ -919,7 +1156,8 @@ mod tests {
             "tt0133093",
             Some(1999),
         );
-        let line = result_row(24, 2, 12, &long, false);
+        let (title, id) = long.row();
+        let line = result_row(24, 2, 12, &title, &id, false);
         let text: String = line
             .spans
             .iter()

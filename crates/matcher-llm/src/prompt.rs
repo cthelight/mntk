@@ -1,0 +1,300 @@
+//! Building the matcher prompt and trimming long subtitle text.
+
+use mntk_core::source::EpisodeInfo;
+
+/// The default subtitle-text budget for one matching request.
+///
+/// Local models have finite context windows; 24k characters is a few
+/// thousand tokens — enough dialogue to identify one or two episodes.
+pub const DEFAULT_SUBTITLE_CHAR_CAP: usize = 24_000;
+
+/// What the matcher needs to know about one video file.
+#[derive(Debug, Clone)]
+pub struct MatchRequest<'a> {
+    /// The series title, e.g. `"Breaking Bad"`.
+    pub show: &'a str,
+    /// The first-air year, when known.
+    pub year: Option<u16>,
+    /// The season the file belongs to.
+    pub season: u32,
+    /// The episodes of that season, in episode-number order.
+    pub episodes: &'a [EpisodeInfo],
+    /// The length of the video file, when known.
+    ///
+    /// Matching context: together with the episode runtimes it lets the
+    /// model tell that, say, a 25-minute file cannot hold two 25-minute
+    /// episodes — or that a "Part 2" file mostly holds its own episode
+    /// plus a recap.
+    pub file_duration: Option<std::time::Duration>,
+    /// The extracted subtitle text. Already cleaned of markup; may be
+    /// long, so run it through [`truncate_subtitle`] first.
+    pub subtitles: &'a str,
+}
+
+/// Builds the user prompt: series context, the season's episode list, and
+/// the subtitle text between explicit markers.
+pub fn build_prompt(request: &MatchRequest<'_>) -> String {
+    let year = request
+        .year
+        .map(|year| format!(" ({year})"))
+        .unwrap_or_default();
+
+    let length = request
+        .file_duration
+        .map(|duration| format!(" The file is {} long.", describe_length(duration)))
+        .unwrap_or_default();
+
+    let mut prompt = format!(
+        "The subtitle text below was extracted from one video file of the series \"{}\"{year}, season {}.{length}\n\n",
+        request.show, request.season
+    );
+
+    prompt.push_str("The episodes of this season are:\n");
+    for episode in request.episodes {
+        let title = episode
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or("(untitled)");
+        prompt.push_str(&format!(
+            "- E{number}: \"{title}\"",
+            number = episode.number
+        ));
+        if let Some(minutes) = episode.runtime_minutes {
+            prompt.push_str(&format!(" ({minutes} min)"));
+        }
+        if let Some(plot) = episode
+            .plot
+            .as_deref()
+            .map(str::trim)
+            .filter(|plot| !plot.is_empty())
+        {
+            prompt.push_str(&format!(" — {plot}"));
+        }
+        prompt.push('\n');
+    }
+
+    prompt.push_str(
+        "\nIdentify which episode number or numbers the subtitle text belongs to. \
+One video file may contain more than one episode.\n\n\
+Two cautions for multi-episode files:\n\
+- A file named like a \"Part 2\" often opens with a recap of Part 1. Recap \
+text is not new episode content: list only the episodes whose new content \
+the file holds.\n\
+- The runtimes must add up: the file's length has to cover every episode \
+you list, plus any recap. A file cannot be shorter than the episodes it \
+claims — when the lengths do not add up, prefer the fewer episodes that \
+fit.\n\n\
+Reply with ONLY one JSON object in this exact shape:\n\
+{\"episodes\": [2], \"confidence\": 0.9, \"reason\": \"one short sentence\"}\n\n\
+- \"episodes\": the episode numbers from the list above, in the order they \
+appear in the file; an empty list when you cannot tell.\n\
+- \"confidence\": 0.0 to 1.0, how sure you are.\n\
+- \"reason\": one short sentence.\n\n\
+Begin subtitle text.\n",
+    );
+    prompt.push_str(request.subtitles);
+    prompt.push_str("\nEnd subtitle text.");
+    prompt
+}
+
+/// A file length in whole minutes, rounded to the nearest: `"about 25
+/// minutes"`, or `"about a minute"` for anything under 90 seconds.
+fn describe_length(duration: std::time::Duration) -> String {
+    let minutes = (duration.as_secs() + 30) / 60;
+    if minutes <= 1 {
+        "about a minute".to_string()
+    } else {
+        format!("about {minutes} minutes")
+    }
+}
+
+/// Trims `text` to at most `max_chars` characters, keeping the head and
+/// the tail — subtitles usually identify an episode at both ends — and
+/// marking the omission.
+///
+/// Text that already fits is returned unchanged.
+pub fn truncate_subtitle(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+
+    // Two thirds head, one third tail.
+    let head_len = (max_chars * 2) / 3;
+    let tail_len = max_chars - head_len;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(total - tail_len).collect();
+    let omitted = total - head_len - tail_len;
+
+    format!("{head}\n\n[... {omitted} characters omitted ...]\n\n{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn episode(
+        number: u32,
+        title: Option<&str>,
+        plot: Option<&str>,
+        runtime: Option<u32>,
+    ) -> EpisodeInfo {
+        EpisodeInfo {
+            season: 1,
+            number,
+            title: title.map(str::to_string),
+            plot: plot.map(str::to_string),
+            runtime_minutes: runtime,
+        }
+    }
+
+    #[test]
+    fn prompt_names_the_show_season_and_episodes() {
+        let request = MatchRequest {
+            show: "Breaking Bad",
+            year: Some(2008),
+            season: 1,
+            episodes: &[
+                episode(
+                    1,
+                    Some("Pilot"),
+                    Some("A chemistry teacher cooks meth."),
+                    None,
+                ),
+                episode(2, None, None, None),
+            ],
+            file_duration: None,
+            subtitles: "- - -\nI am the one who knocks.\n- - -",
+        };
+        let prompt = build_prompt(&request);
+
+        assert!(
+            prompt.contains("\"Breaking Bad\" (2008), season 1"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("- E1: \"Pilot\" — A chemistry teacher cooks meth."),
+            "{prompt}"
+        );
+        // Untitled episodes still get a line.
+        assert!(prompt.contains("- E2: \"(untitled)\""), "{prompt}");
+        // The subtitle text sits between the markers, unmodified.
+        assert!(
+            prompt.contains(
+                "Begin subtitle text.\n- - -\nI am the one who knocks.\n- - -\nEnd subtitle text."
+            ),
+            "{prompt}"
+        );
+        // The reply contract is stated.
+        assert!(
+            prompt.contains("{\"episodes\": [2], \"confidence\": 0.9"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn prompt_omits_an_unknown_year() {
+        let request = MatchRequest {
+            show: "Some Show",
+            year: None,
+            season: 3,
+            episodes: &[],
+            file_duration: None,
+            subtitles: "text",
+        };
+        let prompt = build_prompt(&request);
+        assert!(prompt.contains("\"Some Show\", season 3"), "{prompt}");
+        assert!(!prompt.contains("("), "no year parenthetical expected");
+    }
+
+    #[test]
+    fn prompt_reports_runtimes_and_the_file_length() {
+        let request = MatchRequest {
+            show: "Some Show",
+            year: None,
+            season: 1,
+            episodes: &[
+                episode(1, Some("Pilot"), None, Some(57)),
+                episode(2, Some("Next"), None, None),
+            ],
+            // 57 minutes and 12 seconds rounds to 57.
+            file_duration: Some(std::time::Duration::from_secs(57 * 60 + 12)),
+            subtitles: "text",
+        };
+        let prompt = build_prompt(&request);
+
+        // The runtime rides on the episode line; episodes without one
+        // simply lack it.
+        assert!(prompt.contains("- E1: \"Pilot\" (57 min)"), "{prompt}");
+        assert!(prompt.contains("- E2: \"Next\"\n"), "{prompt}");
+        // The file's own length is stated up front.
+        assert!(
+            prompt.contains("season 1. The file is about 57 minutes long."),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn prompt_warns_about_recaps_and_length_arithmetic() {
+        let request = MatchRequest {
+            show: "Some Show",
+            year: None,
+            season: 1,
+            episodes: &[],
+            file_duration: None,
+            subtitles: "text",
+        };
+        let prompt = build_prompt(&request);
+
+        // The Part 2 recap caution and the runtime-add-up caution are
+        // always present, with or without duration data.
+        assert!(prompt.contains("recap of Part 1"), "{prompt}");
+        assert!(
+            prompt.contains("the file's length has to cover every episode"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn truncate_keeps_short_text_unchanged() {
+        assert_eq!(truncate_subtitle("short", 100), "short");
+        // Exactly at the cap also passes through.
+        assert_eq!(truncate_subtitle("12345", 5), "12345");
+    }
+
+    #[test]
+    fn truncate_keeps_head_and_tail_and_marks_the_gap() {
+        let text: String = (0..1000).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let truncated = truncate_subtitle(&text, 100);
+
+        // Head is the first 66 characters, tail the last 34.
+        assert!(truncated.starts_with(&text[..66]), "{truncated}");
+        assert!(truncated.ends_with(&text[966..]), "{truncated}");
+        // The marker reports how much went missing.
+        assert!(
+            truncated.contains("[... 900 characters omitted ...]"),
+            "{truncated}"
+        );
+        // Character-boundary safe: the result is valid UTF-8 by
+        // construction, but check the round trip anyway.
+        assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn truncate_counts_characters_not_bytes() {
+        // Multibyte characters must not split mid-glyph.
+        let text = "é".repeat(100);
+        let truncated = truncate_subtitle(&text, 10);
+        assert!(truncated.starts_with(&"é".repeat(6)));
+        assert!(truncated.ends_with(&"é".repeat(4)));
+    }
+
+    #[test]
+    fn truncate_degenerate_cap_still_works() {
+        // Nothing survives a zero cap; the marker still explains why.
+        let truncated = truncate_subtitle("abcdef", 0);
+        assert_eq!(truncated, "\n\n[... 6 characters omitted ...]\n\n");
+    }
+}

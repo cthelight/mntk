@@ -40,3 +40,35 @@ pub(crate) struct SearchEntry {
     #[serde(rename = "Type")]
     pub r#type: String,
 }
+
+/// The response to a `t=<imdbID>&Season=<n>` season query.
+///
+/// Note: the free API's episode entries carry titles and numbers but **no
+/// plots**, so the LLM matcher has to work from titles alone on OMDB.
+#[derive(Debug, Deserialize)]
+pub(crate) struct SeasonResponse {
+    /// OMDB uses the strings `"True"`/`"False"` here, not JSON booleans.
+    #[serde(rename = "Response")]
+    pub response: String,
+    /// Present when `response` is `"False"`; carries OMDB's explanation
+    /// (e.g. `"Season not found!"`).
+    #[serde(rename = "Error", default)]
+    pub error: Option<String>,
+    #[serde(rename = "Episodes", default)]
+    pub episodes: Vec<EpisodeEntry>,
+}
+
+/// One episode row of a season query.
+#[derive(Debug, Deserialize)]
+pub(crate) struct EpisodeEntry {
+    /// OMDB uses `"N/A"` when it does not know the title.
+    #[serde(rename = "Title")]
+    pub title: String,
+    /// The episode number as a string (e.g. `"2"`).
+    #[serde(rename = "Episode")]
+    pub episode: String,
+    /// The running time as a string (e.g. `"23 min"`); OMDB uses `"N/A"`
+    /// when it does not know one, and some responses omit the field.
+    #[serde(rename = "Runtime", default)]
+    pub runtime: Option<String>,
+}

@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::source::MovieSearchResult;
+use crate::source::{EpisodeInfo, MovieSearchResult, SeriesSearchResult};
 
 /// Characters that are invalid in file names.
 ///
@@ -98,6 +98,96 @@ fn base_name(title: &str, year: Option<u16>) -> String {
         Some(year) => format!("{title} ({year})"),
         None => title.to_string(),
     }
+}
+
+/// The computed names for an episode rename operation.
+///
+/// All names are relative to whatever base directory the caller chooses
+/// (the CLI uses the current working directory).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeRenamePlan {
+    /// The show directory name, e.g. `Breaking Bad (2008)`.
+    pub show_dir: String,
+    /// The season directory name, e.g. `Season 01`.
+    pub season_dir: String,
+    /// The file name including extension, e.g.
+    /// `Breaking Bad (2008) - S01E02 - Hit the Monkey [imdbid-tt0903747].mkv`.
+    pub file_name: String,
+}
+
+impl EpisodeRenamePlan {
+    /// The final file path under `base`.
+    pub fn target_file(&self, base: &Path) -> PathBuf {
+        base.join(&self.show_dir)
+            .join(&self.season_dir)
+            .join(&self.file_name)
+    }
+}
+
+/// The show directory name for `series`: the sanitized `Title (Year)`,
+/// e.g. `Breaking Bad (2008)`.
+pub fn series_dir_name(series: &SeriesSearchResult) -> String {
+    sanitize(&base_name(&series.title, series.year))
+}
+
+/// Computes the directory and file names for moving one episode file (or a
+/// multi-episode file) into the Jellyfin/Plex TV layout:
+///
+/// `<Show (Year)>/Season NN/<Show (Year)> - S01E02 - <Title> [imdbid-ttXXXXXXX].<ext>`
+///
+/// `episodes` are the episodes the file contains, in season order; the first
+/// one supplies the title and the episode code. A file with several episodes
+/// gets the scene-standard multi-episode code `S01E02E03`.
+///
+/// The IMDB id tag is embedded only when `embed_imdb_id` is set and `imdb_id`
+/// is a well-formed IMDB id.
+pub fn plan_episode_rename(
+    source: &Path,
+    series: &SeriesSearchResult,
+    season: u32,
+    episodes: &[EpisodeInfo],
+    imdb_id: Option<&str>,
+    embed_imdb_id: bool,
+) -> EpisodeRenamePlan {
+    let show_dir = series_dir_name(series);
+    let season_dir = format!("Season {season:02}");
+
+    let first = episodes
+        .first()
+        .expect("an episode rename needs at least one episode");
+    let code = episode_code(season, episodes);
+
+    let mut stem = format!("{show_dir} - S{code}");
+    if let Some(title) = first
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        stem.push_str(&format!(" - {}", sanitize(title)));
+    }
+    if embed_imdb_id && let Some(id) = imdb_id.filter(|id| is_valid_imdb_id(id)) {
+        // Normalize to lowercase: that is the canonical form.
+        stem.push_str(&format!(" [imdbid-{}]", id.to_ascii_lowercase()));
+    }
+    let file_name = match source.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) => format!("{stem}.{ext}"),
+        None => stem,
+    };
+    EpisodeRenamePlan {
+        show_dir,
+        season_dir,
+        file_name,
+    }
+}
+
+/// The episode code for a (possibly multi-episode) file: `01E02`, `01E02E03`.
+fn episode_code(season: u32, episodes: &[EpisodeInfo]) -> String {
+    let mut code = format!("{season:02}");
+    for episode in episodes {
+        code.push_str(&format!("E{:02}", episode.number));
+    }
+    code
 }
 
 #[cfg(test)]
@@ -248,6 +338,150 @@ mod tests {
         assert_eq!(
             plan.target_file(base),
             Path::new("/home/user/movies/The Matrix (1999)/The Matrix (1999).mkv")
+        );
+    }
+
+    fn series(title: &str, year: Option<u16>) -> SeriesSearchResult {
+        SeriesSearchResult {
+            id: SourceId::new("533"),
+            imdb_id: Some("tt0903747".to_string()),
+            title: title.to_string(),
+            year,
+        }
+    }
+
+    fn episode(number: u32, title: Option<&str>, plot: Option<&str>) -> EpisodeInfo {
+        EpisodeInfo {
+            season: 1,
+            number,
+            title: title.map(str::to_string),
+            plot: plot.map(str::to_string),
+            runtime_minutes: None,
+        }
+    }
+
+    #[test]
+    fn episode_plan_full_layout() {
+        let plan = plan_episode_rename(
+            Path::new("/tmp/bb_s01e02.mkv"),
+            &series("Breaking Bad", Some(2008)),
+            1,
+            &[episode(2, Some("The Cat's in the Bag..."), None)],
+            Some("tt0903747"),
+            true,
+        );
+        assert_eq!(plan.show_dir, "Breaking Bad (2008)");
+        assert_eq!(plan.season_dir, "Season 01");
+        // Trailing dots in the episode title are stripped by sanitize.
+        assert_eq!(
+            plan.file_name,
+            "Breaking Bad (2008) - S01E02 - The Cat's in the Bag [imdbid-tt0903747].mkv"
+        );
+        assert_eq!(
+            plan.target_file(Path::new("/tv")),
+            Path::new(
+                "/tv/Breaking Bad (2008)/Season 01/Breaking Bad (2008) - S01E02 - The Cat's in the Bag [imdbid-tt0903747].mkv"
+            )
+        );
+    }
+
+    #[test]
+    fn episode_plan_multi_episode_file() {
+        let plan = plan_episode_rename(
+            Path::new("file.mkv"),
+            &series("Breaking Bad", Some(2008)),
+            1,
+            &[episode(2, Some("One"), None), episode(3, Some("Two"), None)],
+            Some("tt0903747"),
+            true,
+        );
+        // The title comes from the first episode only.
+        assert_eq!(
+            plan.file_name,
+            "Breaking Bad (2008) - S01E02E03 - One [imdbid-tt0903747].mkv"
+        );
+    }
+
+    #[test]
+    fn episode_plan_without_title_omits_the_dash() {
+        let plan = plan_episode_rename(
+            Path::new("file.mkv"),
+            &series("Some Show", None),
+            3,
+            &[episode(12, None, None)],
+            None,
+            false,
+        );
+        assert_eq!(plan.show_dir, "Some Show");
+        assert_eq!(plan.season_dir, "Season 03");
+        assert_eq!(plan.file_name, "Some Show - S03E12.mkv");
+    }
+
+    #[test]
+    fn episode_plan_ignores_invalid_imdb_ids() {
+        let plan = plan_episode_rename(
+            Path::new("file.mkv"),
+            &series("Some Show", Some(2020)),
+            1,
+            &[episode(1, Some("Pilot"), None)],
+            Some("not-an-id"),
+            true,
+        );
+        assert_eq!(plan.file_name, "Some Show (2020) - S01E01 - Pilot.mkv");
+    }
+
+    #[test]
+    fn series_dir_name_is_the_sanitized_title_and_year() {
+        assert_eq!(
+            series_dir_name(&series("Breaking Bad", Some(2008))),
+            "Breaking Bad (2008)"
+        );
+        assert_eq!(series_dir_name(&series("Some Show", None)), "Some Show");
+        assert_eq!(
+            series_dir_name(&series("Show: The <Reboot>", Some(2020))),
+            "Show_ The _Reboot_ (2020)"
+        );
+    }
+
+    #[test]
+    fn episode_plan_zero_pads_seasons_and_episodes() {
+        let plan = plan_episode_rename(
+            Path::new("file.mkv"),
+            &series("Show", Some(2000)),
+            7,
+            &[episode(9, Some("Nine"), None)],
+            None,
+            false,
+        );
+        assert_eq!(plan.season_dir, "Season 07");
+        assert_eq!(plan.file_name, "Show (2000) - S07E09 - Nine.mkv");
+
+        // Three-digit episode numbers are not truncated.
+        let plan = plan_episode_rename(
+            Path::new("file.mkv"),
+            &series("Show", Some(2000)),
+            1,
+            &[episode(105, None, None)],
+            None,
+            false,
+        );
+        assert!(plan.file_name.contains("S01E105"), "{}", plan.file_name);
+    }
+
+    #[test]
+    fn episode_plan_sanitizes_show_and_episode_titles() {
+        let plan = plan_episode_rename(
+            Path::new("file.mkv"),
+            &series("Show: The Reboot <2020>", None),
+            1,
+            &[episode(1, Some("Pilot: Part 1/2"), None)],
+            None,
+            false,
+        );
+        assert_eq!(plan.show_dir, "Show_ The Reboot _2020_");
+        assert_eq!(
+            plan.file_name,
+            "Show_ The Reboot _2020_ - S01E01 - Pilot_ Part 1_2.mkv"
         );
     }
 }

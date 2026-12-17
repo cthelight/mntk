@@ -1,0 +1,12 @@
+[package]
+name = "mntk-source-tmdb"
+description = "TMDB metadata source for mntk"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+form_urlencoded.workspace = true
+mntk-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

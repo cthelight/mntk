@@ -4,18 +4,24 @@ A suite of fast, efficient command-line tools for naming local media files
 using metadata from public sources.
 
 `mntk` replaces a collection of bash + `curl` + `jq` + `dialog` scripts with
-a single, well-tested Rust binary. The first tool, `mntk movie`, ports
-`movie_search_and_rename_single` from `legacy/media_funcs.sh`.
+a single, well-tested Rust binary. `mntk movie` ports
+`movie_search_and_rename_single` from `legacy/media_funcs.sh`; `mntk tv`
+adds episode-level naming driven by subtitle text and a local LLM.
 
 ## Status
 
-`mntk movie` is functional. More tools (series/episodes) are planned.
+`mntk movie` and `mntk tv` are functional.
 
 ## Requirements
 
 - Rust (edition 2024 toolchain)
 - An [OMDB API key](https://www.omdbapi.com/apikey.aspx) — free, and required
   by OMDB even for the basic API
+- For `mntk tv`: a [TMDB API key](https://www.themoviedb.org/) (recommended —
+  OMDB episode listings carry no plots, which the LLM matcher leans on) and
+  an OpenAI-compatible LLM endpoint — local (Ollama, llama.cpp, vLLM, LM
+  Studio, …) or hosted (pass an API key; it travels as a Bearer token).
+  There is no default endpoint: it must be configured.
 
 ## Building
 
@@ -31,8 +37,8 @@ make uninstall  # removes it again
 
 ## `mntk movie`
 
-Searches OMDB for the movie a file belongs to, then moves it into a
-`<Title (Year)>/` folder under the **current working directory**:
+Searches the metadata source for the movie a file belongs to, then moves it
+into a `<Title (Year)>/` folder under the **current working directory**:
 
 ```
 The.Matrix.1999.1080p.mkv
@@ -56,8 +62,8 @@ mntk movie [OPTIONS] <FILE>
 | `--dry-run` | Print the planned move without touching anything. |
 | `--force` | Overwrite an existing file at the destination. |
 | `--no-imdb-id` | Do not embed the `[imdbid-…]` tag in the file name. |
-| `--source <SOURCE>` | Metadata source (`omdb`). Global; may appear before or after the subcommand. |
-| `--api-key <KEY>` | OMDB API key. Global; highest-priority key source. |
+| `--source <SOURCE>` | Metadata source (`omdb` or `tmdb`). Global; may appear before or after the subcommand. |
+| `--api-key <KEY>` | API key for the selected source. Global; highest-priority key source. |
 | `--config <PATH>` | Config file to use instead of the default location. Global. |
 
 ### Interactive (terminal)
@@ -125,53 +131,160 @@ mntk movie movie.mkv --search "The Matrix" --select 1
 - The IMDB id is embedded only when well-formed (`tt` + 7–10 digits) and is
   normalized to lowercase.
 
+## `mntk tv`
+
+Takes MKV files (or directories scanned recursively), identifies the series
+and season, extracts each file's subtitle text **in pure Rust** (no ffmpeg),
+asks a local LLM which episode(s) the file contains, and renames it into
+the Jellyfin/Plex TV layout under the **current working directory**:
+
+```
+episodes/bb.s01e02.1080p.mkv
+    → Breaking Bad (2008)/Season 01/Breaking Bad (2008) - S01E02 - The Cat's in the Bag [imdbid-tt0903747].mkv
+```
+
+A file holding two episodes gets the scene-standard multi-episode code:
+`… - S01E02E03 - <Title>.mkv` (the title comes from the first episode).
+
+### How a file is matched
+
+1. **Subtitle extraction** — the first enabled, non-forced text subtitle
+   track (`S_TEXT/UTF8`, `S_TEXT/ASS`, …) is parsed out of the Matroska
+   container directly; ASS markup and lacing are handled. Bitmap subtitles
+   (PGS, VobSub) are listed but not decoded: those files are skipped with a
+   "needs OCR, not yet" note.
+2. **Episode identification** — the subtitle text (head and tail kept,
+   middle omitted beyond `--subtitle-chars`), the file's own length (read
+   from the Matroska `Duration` element), and the season's episode list
+   (titles, plots, and runtimes) go to the configured OpenAI-compatible
+   chat endpoint at temperature 0. The prompt tells the model that a
+   "Part 2" file often opens with a recap of Part 1 — recap text is not
+   new episode content — and that the runtimes must add up to the file's
+   length, so a 25-minute file is never reported as holding two 25-minute
+   episodes. The reply must be a JSON object with the episode numbers, a
+   confidence, and a reason; an unparseable reply is retried once with a
+   sterner instruction.
+3. **Guard rails** — a file is *not* renamed when the LLM identifies no
+   episodes, reports confidence below 0.5, claims an episode the season does
+   not have, or claims an episode an earlier file already took. Existing
+   destinations are kept unless `--force`. Skipped files are reported and
+   left in place; the run ends with a `renamed/skipped` summary.
+
+### Usage
+
+```
+mntk tv [OPTIONS] <FILES>...
+```
+
+| Flag | Description |
+|---|---|
+| `--search <TITLE>` | Series search term. In a terminal this prefills the input box (editable); outside a terminal it is used directly. |
+| `--guess` | Derive the search term from the first file name (bracketed tags and episode markers like `S01E02` dropped). Mutually exclusive with `--search`. |
+| `--select <N>` | Pick series result N (1-based) without prompting. |
+| `--season <N>` | The season the files belong to. Without it, a terminal prompts (prefilled from an `Sxx` hint in the file names, else 1); a non-interactive session falls back to the hint and otherwise fails. |
+| `--dry-run` | Print the rename plans without touching anything. |
+| `--force` | Overwrite an existing file at a destination. |
+| `--no-imdb-id` | Do not embed the `[imdbid-…]` tag in the file name. |
+| `--llm-base-url <URL>` | OpenAI-compatible endpoint, e.g. `http://localhost:11434/v1`. Overrides `MNTK_LLM_BASE_URL` and `llm.base_url`. No default. |
+| `--llm-model <MODEL>` | Model name to request. Overrides `MNTK_LLM_MODEL` and `llm.model`. No default. |
+| `--llm-api-key <KEY>` | API key for the endpoint, sent as an `Authorization: Bearer` header. Overrides `MNTK_LLM_API_KEY` and `llm.api_key`. Optional — local endpoints need no auth. |
+| `--subtitle-chars <N>` | Subtitle-text budget per request (default 24000); longer text is trimmed head and tail. |
+
+Series selection, the season prompt, and the rename preview use the same
+dialog TUI as `mntk movie`.
+
+### Examples
+
+```sh
+# Interactive: pick the series, confirm the season, rename everything.
+mntk tv ~/Downloads/episodes
+
+# Non-interactive, against Ollama, TMDB, print-only:
+mntk tv bb.s01e02.mkv bb.s01e03.mkv \
+    --search "Breaking Bad" --select 1 --season 1 \
+    --source tmdb --llm-base-url http://localhost:11434/v1 --llm-model llama3 \
+    --dry-run
+
+# Hosted OpenAI-compatible endpoint: the API key travels as a Bearer token.
+mntk tv bb.s01e02.mkv \
+    --llm-base-url https://api.example.com/v1 --llm-model some-model \
+    --llm-api-key "$SOME_API_KEY"
+```
+
+Exit codes are the same as `mntk movie` (see above); a skipped file is not
+a failure — read the summary line.
+
 ## Configuration
 
 Optionally place a YAML file at `~/.config/mntk/config.yaml`
 (`$XDG_CONFIG_HOME/mntk/config.yaml`):
 
 ```yaml
-source: omdb            # default metadata source
+source: omdb            # default metadata source (omdb or tmdb)
 embed_imdb_id: true     # embed [imdbid-…] tags in file names
 omdb:
   api_key: "your-key-here"
   base_url: "http://www.omdbapi.com"   # e.g. https://api.omdbbox.com for the paid API
+tmdb:
+  api_key: "your-tmdb-key-or-v4-token" # v3 keys and v4 read-access tokens both work
+  base_url: "https://api.themoviedb.org/3"
+llm:
+  base_url: "http://localhost:11434/v1"  # OpenAI-compatible endpoint (no default)
+  model: "llama3"                        # model name to request (no default)
+  api_key: "sk-..."                      # optional; sent as a Bearer token
 ```
 
-A missing file is fine — everything has a default.
+A missing file is fine — everything except the LLM settings has a default.
+`llm.base_url` and `llm.model` have no defaults on purpose: `mntk tv`
+refuses to guess where your subtitles should go. `llm.api_key` is optional;
+local endpoints need no auth.
 
 ### API key precedence
 
+Per source, the first set wins:
+
 1. `--api-key <KEY>`
-2. `OMDB_API_KEY` environment variable
-3. `OMDB_ID` environment variable (legacy name, kept for the old scripts)
-4. `omdb.api_key` in the config file
+2. `OMDB_API_KEY` / `TMDB_API_KEY` environment variable
+3. `OMDB_ID` environment variable (legacy OMDB name, kept for the old scripts)
+4. `omdb.api_key` / `tmdb.api_key` in the config file
+
+The LLM settings follow the same shape: `--llm-base-url` /
+`--llm-model` / `--llm-api-key`, then `MNTK_LLM_BASE_URL` /
+`MNTK_LLM_MODEL` / `MNTK_LLM_API_KEY`, then `llm.base_url` /
+`llm.model` / `llm.api_key`. The endpoint and model are required; the
+API key is optional and, when set, travels as an `Authorization: Bearer`
+header — so hosted OpenAI-compatible endpoints work too.
 
 ## Workspace layout
 
 | Crate | Package | Description |
 |---|---|---|
-| `crates/core` | `mntk-core` | Source-agnostic core: metadata source trait, naming rules, configuration |
-| `crates/source-omdb` | `mntk-source-omdb` | OMDB metadata source implementation |
+| `crates/core` | `mntk-core` | Source-agnostic core: metadata source traits, naming rules, configuration, HTTP transport seam |
+| `crates/source-omdb` | `mntk-source-omdb` | OMDB metadata source (movies + episode listings) |
+| `crates/source-tmdb` | `mntk-source-tmdb` | TMDB metadata source (v3 keys and v4 tokens; episodes with plots) |
+| `crates/matroska` | `mntk-matroska` | Pure-Rust Matroska reader: track listing and text subtitle extraction |
+| `crates/matcher-llm` | `mntk-matcher-llm` | Local LLM subtitle-to-episode matcher (OpenAI-compatible chat endpoints) |
 | `crates/cli` | `mntk` | The command-line interface (binary `mntk`) |
 
-Providers implement `mntk_core::MovieSource`; the CLI depends only on that
-trait. Adding TVDB/TMDB later is a new `crates/source-*` crate plus one more
-`Source` variant — no changes to the core or the command flow.
+Providers implement `mntk_core::MovieSource` / `mntk_core::SeriesSource`;
+the CLI depends only on those traits. Adding another provider is a new
+`crates/source-*` crate plus one more `Source` variant — no changes to the
+core or the command flow.
 
 ## Development
 
 ```sh
-make test         # 80 unit tests, no network required
+make test         # ~190 unit tests, no network required
 make clippy
 make fmt          # or: make fmt-check (CI-style, exits non-zero on drift)
 make check        # quick type-check without codegen
 make clean
 ```
 
-Tests never touch the network: the OMDB provider is tested against an
-in-memory transport, and the CLI's decision logic against an in-memory
-source.
+Tests never touch the network: the metadata providers and the LLM matcher
+are tested against in-memory transports, the MKV parser against
+hand-built fixtures, and the CLI's decision logic against in-memory
+sources.
 
 ## Reference
 

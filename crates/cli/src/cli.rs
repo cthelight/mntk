@@ -5,7 +5,9 @@
 
 use std::path::PathBuf;
 
+use anyhow::{Result, anyhow};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use mntk_core::config::Config;
 
 /// Media Naming Toolkit: name local media files after their metadata.
 #[derive(Debug, Parser)]
@@ -20,29 +22,45 @@ pub struct Cli {
 
 /// Metadata sources.
 ///
-/// Only OMDB ships in v1; the enum exists so adding TVDB/TMDB later is a
-/// new variant plus a new source crate, not a breaking CLI change.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+/// OMDB covers movies and (plot-free) episode listings; TMDB adds episode
+/// plots, which the `tv` command's LLM matcher leans on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Source {
     /// The OMDB API (http://www.omdbapi.com).
-    #[default]
     Omdb,
+    /// The TMDB API (https://www.themoviedb.org).
+    Tmdb,
 }
 
 impl Source {
     pub fn as_str(self) -> &'static str {
         match self {
             Source::Omdb => "omdb",
+            Source::Tmdb => "tmdb",
         }
     }
+}
+
+/// The source to use: the `--source` flag when given, else the config
+/// file's `source` (which defaults to OMDB).
+pub fn resolve_source(global: &GlobalOpts, config: &Config) -> Result<Source> {
+    if let Some(source) = global.source {
+        return Ok(source);
+    }
+    Source::from_str(&config.source, true).map_err(|_| {
+        anyhow!(
+            "unknown metadata source {:?} in config file (expected \"omdb\" or \"tmdb\")",
+            config.source
+        )
+    })
 }
 
 /// Options accepted at every level (global or per-subcommand).
 #[derive(Debug, Clone, Args)]
 pub struct GlobalOpts {
-    /// Metadata source to use.
-    #[arg(long, value_enum, default_value_t, global = true)]
-    pub source: Source,
+    /// Metadata source to use (default: the config file's `source`).
+    #[arg(long, value_enum, global = true)]
+    pub source: Option<Source>,
 
     /// Path to a config file (default: ~/.config/mntk/config.yaml).
     #[arg(long, global = true)]
@@ -50,7 +68,8 @@ pub struct GlobalOpts {
 
     /// API key for the metadata source.
     ///
-    /// Overrides OMDB_API_KEY, OMDB_ID, and the config file.
+    /// Overrides OMDB_API_KEY, OMDB_ID, TMDB_API_KEY, and the config
+    /// file's `omdb.api_key` / `tmdb.api_key`.
     #[arg(long, global = true)]
     pub api_key: Option<String>,
 }
@@ -59,6 +78,8 @@ pub struct GlobalOpts {
 pub enum Command {
     /// Search for a movie and rename the file into "<Title (Year)>/".
     Movie(MovieOpts),
+    /// Match MKV subtitle text to episodes and rename into the TV layout.
+    Tv(TvOpts),
 }
 
 /// Options for `mntk movie`.
@@ -98,13 +119,102 @@ pub struct MovieOpts {
     pub no_imdb_id: bool,
 }
 
+/// Options for `mntk tv`.
+///
+/// The command takes one or more MKV files or directories (scanned
+/// recursively); each file's subtitle text is matched against the chosen
+/// series' episode list by a local LLM, and the file is renamed into
+/// `<Show (Year)>/Season NN/<Show (Year)> - S01E02 - <Title>.<ext>`.
+#[derive(Debug, Args)]
+pub struct TvOpts {
+    /// MKV files, or directories to scan recursively for them.
+    #[arg(required = true)]
+    pub files: Vec<PathBuf>,
+
+    /// Search term for the series. In a terminal this prefills the input
+    /// box (still editable); outside a terminal it is used directly.
+    #[arg(long, conflicts_with = "guess")]
+    pub search: Option<String>,
+
+    /// Guess the series from the first file name.
+    ///
+    /// Bracketed release tags and episode markers (`S01E02`, `1x02`) are
+    /// dropped, and the tokens stop after the first year-like one.
+    #[arg(long)]
+    pub guess: bool,
+
+    /// Pick series result N (1-based) without prompting.
+    #[arg(long)]
+    pub select: Option<u32>,
+
+    /// The season the files belong to.
+    ///
+    /// Without this, a terminal prompts for it (prefilled from an `Sxx`
+    /// hint in the file names, else 1); a non-interactive session falls
+    /// back to the hint and otherwise fails.
+    #[arg(long)]
+    pub season: Option<u32>,
+
+    /// Print the rename plans instead of moving the files.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Overwrite an existing file at a destination.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Do not embed the "[imdbid-ttXXXXXXX]" tag in the file name.
+    #[arg(long)]
+    pub no_imdb_id: bool,
+
+    /// OpenAI-compatible LLM base URL (e.g. `http://localhost:11434/v1`).
+    ///
+    /// Overrides MNTK_LLM_BASE_URL and the config file's `llm.base_url`.
+    /// There is no default: the endpoint must be configured.
+    #[arg(long)]
+    pub llm_base_url: Option<String>,
+
+    /// LLM model name to request.
+    ///
+    /// Overrides MNTK_LLM_MODEL and the config file's `llm.model`. There
+    /// is no default.
+    #[arg(long)]
+    pub llm_model: Option<String>,
+
+    /// API key for the OpenAI-compatible LLM endpoint.
+    ///
+    /// Sent as an `Authorization: Bearer` header — what hosted
+    /// endpoints expect. Overrides MNTK_LLM_API_KEY and the config
+    /// file's `llm.api_key`. Optional: local endpoints (Ollama,
+    /// llama.cpp, ...) need no auth.
+    #[arg(long)]
+    pub llm_api_key: Option<String>,
+
+    /// Maximum subtitle characters sent to the LLM.
+    ///
+    /// Longer text is trimmed head and tail (both ends identify an
+    /// episode); the middle is replaced by an omission marker.
+    #[arg(long, default_value_t = mntk_matcher_llm::DEFAULT_SUBTITLE_CHAR_CAP)]
+    pub subtitle_chars: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn movie_cli(args: &[&str]) -> (GlobalOpts, MovieOpts) {
         let cli = Cli::parse_from(std::iter::once("mntk").chain(args.iter().copied()));
-        let Command::Movie(opts) = cli.command;
+        let Command::Movie(opts) = cli.command else {
+            panic!("expected the movie subcommand");
+        };
+        (cli.global, opts)
+    }
+
+    fn tv_cli(args: &[&str]) -> (GlobalOpts, TvOpts) {
+        let cli = Cli::parse_from(std::iter::once("mntk").chain(args.iter().copied()));
+        let Command::Tv(opts) = cli.command else {
+            panic!("expected the tv subcommand");
+        };
         (cli.global, opts)
     }
 
@@ -122,7 +232,8 @@ mod tests {
         assert!(!opts.dry_run);
         assert!(!opts.force);
         assert!(!opts.no_imdb_id);
-        assert_eq!(global.source, Source::Omdb);
+        // No flag means "ask the config file", not a built-in default.
+        assert_eq!(global.source, None);
         assert!(global.config.is_none());
         assert!(global.api_key.is_none());
     }
@@ -184,12 +295,12 @@ mod tests {
         ]);
 
         assert_eq!(global.api_key.as_deref(), Some("from-before"));
-        assert_eq!(global.source, Source::Omdb);
+        assert_eq!(global.source, Some(Source::Omdb));
     }
 
     #[test]
     fn unknown_source_is_rejected() {
-        let result = Cli::try_parse_from(["mntk", "--source", "tmdb", "movie", "m.mkv"]);
+        let result = Cli::try_parse_from(["mntk", "--source", "tvdb", "movie", "m.mkv"]);
         assert!(result.is_err(), "unknown sources must not parse");
     }
 
@@ -202,6 +313,145 @@ mod tests {
     #[test]
     fn source_round_trips_through_its_cli_name() {
         assert_eq!(Source::from_str("omdb", true).unwrap(), Source::Omdb);
-        assert!(Source::from_str("tmdb", true).is_err());
+        assert_eq!(Source::from_str("tmdb", true).unwrap(), Source::Tmdb);
+        assert_eq!(Source::from_str("TMDB", true).unwrap(), Source::Tmdb);
+        assert!(Source::from_str("tvdb", true).is_err());
+    }
+
+    #[test]
+    fn tv_defaults() {
+        let (_global, opts) = tv_cli(&["tv", "episodes/"]);
+
+        assert_eq!(opts.files, vec![PathBuf::from("episodes/")]);
+        assert!(opts.search.is_none());
+        assert!(opts.select.is_none());
+        assert!(opts.season.is_none());
+        assert!(!opts.guess);
+        assert!(!opts.dry_run);
+        assert!(!opts.force);
+        assert!(!opts.no_imdb_id);
+        assert!(opts.llm_base_url.is_none());
+        assert!(opts.llm_model.is_none());
+        assert!(opts.llm_api_key.is_none());
+        assert_eq!(
+            opts.subtitle_chars,
+            mntk_matcher_llm::DEFAULT_SUBTITLE_CHAR_CAP
+        );
+    }
+
+    #[test]
+    fn tv_takes_multiple_paths_and_all_flags() {
+        let (_global, opts) = tv_cli(&[
+            "tv",
+            "one.mkv",
+            "two.mkv",
+            "dir/",
+            "--search",
+            "breaking bad",
+            "--select",
+            "2",
+            "--season",
+            "3",
+            "--dry-run",
+            "--force",
+            "--no-imdb-id",
+            "--llm-base-url",
+            "http://localhost:11434/v1",
+            "--llm-model",
+            "llama3",
+            "--llm-api-key",
+            "sk-test-key",
+            "--subtitle-chars",
+            "8000",
+        ]);
+
+        assert_eq!(
+            opts.files,
+            vec![
+                PathBuf::from("one.mkv"),
+                PathBuf::from("two.mkv"),
+                PathBuf::from("dir/"),
+            ]
+        );
+        assert_eq!(opts.search.as_deref(), Some("breaking bad"));
+        assert_eq!(opts.select, Some(2));
+        assert_eq!(opts.season, Some(3));
+        assert!(opts.dry_run);
+        assert!(opts.force);
+        assert!(opts.no_imdb_id);
+        assert_eq!(
+            opts.llm_base_url.as_deref(),
+            Some("http://localhost:11434/v1")
+        );
+        assert_eq!(opts.llm_model.as_deref(), Some("llama3"));
+        assert_eq!(opts.llm_api_key.as_deref(), Some("sk-test-key"));
+        assert_eq!(opts.subtitle_chars, 8000);
+    }
+
+    #[test]
+    fn tv_search_and_guess_conflict() {
+        let result = Cli::try_parse_from(["mntk", "tv", "a.mkv", "--search", "x", "--guess"]);
+        assert!(
+            result.is_err(),
+            "--search and --guess must be mutually exclusive"
+        );
+    }
+
+    #[test]
+    fn tv_requires_at_least_one_path() {
+        let result = Cli::try_parse_from(["mntk", "tv"]);
+        assert!(result.is_err(), "the path arguments are required");
+    }
+
+    #[test]
+    fn resolve_source_prefers_the_flag() {
+        let global = GlobalOpts {
+            source: Some(Source::Tmdb),
+            config: None,
+            api_key: None,
+        };
+        let config = Config {
+            source: "omdb".to_string(),
+            ..Config::default()
+        };
+        assert_eq!(resolve_source(&global, &config).unwrap(), Source::Tmdb);
+    }
+
+    #[test]
+    fn resolve_source_falls_back_to_the_config() {
+        let global = GlobalOpts {
+            source: None,
+            config: None,
+            api_key: None,
+        };
+        let config = Config {
+            source: "tmdb".to_string(),
+            ..Config::default()
+        };
+        assert_eq!(resolve_source(&global, &config).unwrap(), Source::Tmdb);
+
+        // The default config source is OMDB, even spelled differently.
+        let config = Config::default();
+        assert_eq!(resolve_source(&global, &config).unwrap(), Source::Omdb);
+        let config = Config {
+            source: "OMDB".to_string(),
+            ..Config::default()
+        };
+        assert_eq!(resolve_source(&global, &config).unwrap(), Source::Omdb);
+    }
+
+    #[test]
+    fn resolve_source_rejects_unknown_config_values() {
+        let global = GlobalOpts {
+            source: None,
+            config: None,
+            api_key: None,
+        };
+        let config = Config {
+            source: "tvdb".to_string(),
+            ..Config::default()
+        };
+        let error = resolve_source(&global, &config).unwrap_err();
+        assert!(error.to_string().contains("tvdb"), "{error}");
     }
 }

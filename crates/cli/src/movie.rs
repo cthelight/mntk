@@ -13,14 +13,14 @@ use std::io::{ErrorKind, IsTerminal};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use mntk_core::config::{self, Config};
+use mntk_core::config::Config;
 use mntk_core::naming::plan_rename;
 use mntk_core::source::{MovieSearchResult, MovieSource};
-use mntk_source_omdb::OmdbSource;
 use thiserror::Error;
 
-use crate::cli::{GlobalOpts, MovieOpts, Source};
-use crate::tui;
+use crate::cli::{GlobalOpts, MovieOpts};
+use crate::{sources, tui};
+use tui::Choice;
 
 /// A user interruption (Ctrl+C or Esc).
 /// Mapped to the conventional exit code 130.
@@ -34,14 +34,8 @@ pub fn run(opts: MovieOpts, global: GlobalOpts) -> Result<()> {
     }
 
     let config = Config::load(global.config.as_deref())?;
-    if config.source != global.source.as_str() {
-        bail!(
-            "config file requests source {:?}, but only \"{}\" is available",
-            config.source,
-            global.source.as_str()
-        );
-    }
-    let source = build_source(&global, &config)?;
+    let kind = crate::cli::resolve_source(&global, &config)?;
+    let source = sources::build_movie_source(kind, &global, &config)?;
 
     let embed_imdb_id = config.embed_imdb_id && !opts.no_imdb_id;
     let base =
@@ -78,29 +72,6 @@ pub fn run(opts: MovieOpts, global: GlobalOpts) -> Result<()> {
     Ok(())
 }
 
-/// Composition root: the only place that knows which concrete source crate
-/// backs a [`Source`].
-fn build_source(global: &GlobalOpts, config: &Config) -> Result<Box<dyn MovieSource>> {
-    let api_key = config::resolve_api_key(
-        global.api_key.as_deref(),
-        config::api_key_from_env().as_deref(),
-        config.omdb.api_key.as_deref(),
-    );
-    match global.source {
-        Source::Omdb => {
-            let api_key = api_key.ok_or_else(|| {
-                anyhow!(
-                    "no OMDB API key: set the OMDB_API_KEY environment variable, pass --api-key, or add omdb.api_key to the config file"
-                )
-            })?;
-            Ok(Box::new(OmdbSource::new(
-                api_key,
-                config.omdb.base_url.clone(),
-            )))
-        }
-    }
-}
-
 fn choose_result(
     source: &dyn MovieSource,
     opts: &MovieOpts,
@@ -115,7 +86,7 @@ fn choose_result(
 
 /// A TTY on both ends is required: the TUI reads keys from stdin and draws
 /// to stdout.
-fn is_interactive() -> bool {
+pub(crate) fn is_interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
@@ -130,7 +101,14 @@ fn choose_interactive(
             .search_movies(term)
             .with_context(|| format!("search for {term:?} failed"))
     };
-    match tui::session(&opts.file, seed, source.name(), embed_imdb_id, search)? {
+    match tui::session(
+        "movie",
+        &opts.file,
+        seed,
+        source.name(),
+        embed_imdb_id,
+        search,
+    )? {
         Some(result) => Ok(result),
         None => Err(anyhow::Error::new(Interrupted)),
     }
@@ -190,7 +168,7 @@ fn choose_non_interactive(source: &dyn MovieSource, opts: &MovieOpts) -> Result<
         results.len()
     );
     for (index, result) in results.iter().enumerate() {
-        message.push_str(&format!("\n  {}. {}", index + 1, tui::label(result)));
+        message.push_str(&format!("\n  {}. {}", index + 1, result.label()));
     }
     bail!("{message}")
 }
@@ -199,7 +177,7 @@ fn choose_non_interactive(source: &dyn MovieSource, opts: &MovieOpts) -> Result<
 ///
 /// `rename(2)` cannot cross filesystems; in that case fall back to copy +
 /// delete.
-fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -217,7 +195,7 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// imdbid markers) are dropped, the rest is split on non-alphanumerics, and
 /// the tokens stop after the first year-like one, since whatever follows is
 /// usually release junk.
-fn derive_query(file: &Path) -> Option<String> {
+pub(crate) fn derive_query(file: &Path) -> Option<String> {
     let stem = file
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())?;
