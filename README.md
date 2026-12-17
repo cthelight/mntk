@@ -150,9 +150,10 @@ A file holding two episodes gets the scene-standard multi-episode code:
 
 1. **Subtitle extraction** — the first enabled, non-forced text subtitle
    track (`S_TEXT/UTF8`, `S_TEXT/ASS`, …) is parsed out of the Matroska
-   container directly; ASS markup and lacing are handled. Bitmap subtitles
-   (PGS, VobSub) are listed but not decoded: those files are skipped with a
-   "needs OCR, not yet" note.
+   container directly; ASS markup and lacing are handled. Bitmap-only files
+   (PGS, VobSub) are converted by shelling out to `rustitles` — an OCR tool
+   for bitmap subtitles, which needs Tesseract — and the result is matched
+   like any other text; `--rustitles <PATH>` points at a non-PATH install.
 2. **Episode identification** — the subtitle text (head and tail kept,
    middle omitted beyond `--subtitle-chars`), the file's own length (read
    from the Matroska `Duration` element), and the season's episode list
@@ -193,6 +194,7 @@ mntk tv [OPTIONS] <FILES>...
 | `--llm-api-key <KEY>` | API key for the endpoint, sent as an `Authorization: Bearer` header. Overrides `MNTK_LLM_API_KEY` and `llm.api_key`. Optional — local endpoints need no auth. |
 | `--llm-timeout <SECONDS>` | Total time budget for one LLM request (each retry gets the full budget). Overrides `llm.timeout_secs`; default 30 s — raise it for slow local models with long prompts. |
 | `--subtitle-chars <N>` | Subtitle-text budget per request; overrides `tv.subtitle_chars` (default 24000); longer text is trimmed head and tail. |
+| `--rustitles <PATH>` | Path to the `rustitles` binary for bitmap-only (PGS/VobSub) files. Default: `rustitles` on the PATH. |
 
 Series selection, the season prompt, and the rename preview use the same
 dialog TUI as `mntk movie`.

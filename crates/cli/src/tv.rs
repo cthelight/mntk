@@ -1,10 +1,10 @@
 //! The `mntk tv` command.
 //!
 //! Takes MKV files (or directories scanned recursively), identifies the
-//! series and season they belong to, extracts each file's subtitle text in
-//! pure Rust, asks a local LLM which episode(s) the file contains — one
-//! file may hold several episodes — and renames the file into the
-//! Jellyfin/Plex TV layout:
+//! series and season they belong to, extracts each file's subtitle text
+//! (shelling out to rustitles for bitmap-only files), asks a local LLM
+//! which episode(s) the file contains — one file may hold several
+//! episodes — and renames the file into the Jellyfin/Plex TV layout:
 //!
 //! `<Show (Year)>/Season NN/<file name>.<ext>`
 //!
@@ -127,7 +127,11 @@ fn process_file(
     base: &Path,
     claimed: &mut HashSet<u32>,
 ) -> Result<bool> {
-    let subtitles = extract_text(file)?;
+    let rustitles = opts
+        .rustitles
+        .as_deref()
+        .unwrap_or_else(|| Path::new("rustitles"));
+    let subtitles = extract_text(file, rustitles)?;
     let text = truncate_subtitle(&subtitles, subtitle_chars);
     // The file's length is matching context, not a requirement: a file
     // that declares no usable duration still gets matched, just without
@@ -246,8 +250,11 @@ fn checked_episodes(
 ///
 /// Prefers an enabled, non-forced text track, then any enabled text
 /// track, then any text track (a forced-only track still beats nothing).
-/// Bitmap-only files are reported as unsupported: OCR is not implemented.
-fn extract_text(file: &Path) -> Result<String> {
+/// Bitmap-only files are converted with `rustitles` — short-term OCR
+/// support: the picked bitmap track goes through [`crate::ocr`], and the
+/// tool's SRT output becomes the text. `rustitles` is the `--rustitles`
+/// path, or `rustitles` on the PATH.
+fn extract_text(file: &Path, rustitles: &Path) -> Result<String> {
     let tracks = mntk_matroska::list_tracks(file)
         .with_context(|| format!("failed to read {}", file.display()))?;
     let track = tracks
@@ -260,8 +267,12 @@ fn extract_text(file: &Path) -> Result<String> {
         })
         .or_else(|| tracks.iter().find(|track| track.is_text_subtitle()));
     let Some(track) = track else {
-        if tracks.iter().any(|track| track.is_bitmap_subtitle()) {
-            bail!("only bitmap subtitles (PGS/VobSub) found: OCR is not supported yet");
+        if let Some(bitmap) = pick_bitmap_track(&tracks) {
+            eprintln!(
+                "mntk: {} has bitmap-only subtitles; converting with rustitles, this may take a while...",
+                file.display()
+            );
+            return crate::ocr::bitmap_to_text(file, bitmap.number, rustitles);
         }
         bail!("no subtitle tracks found");
     };
@@ -272,6 +283,20 @@ fn extract_text(file: &Path) -> Result<String> {
         bail!("subtitle track {} has no text", track.number);
     }
     Ok(text)
+}
+
+/// The bitmap track to convert, mirroring the text-track preference:
+/// enabled and non-forced first, then enabled, then any.
+fn pick_bitmap_track(tracks: &[mntk_matroska::TrackInfo]) -> Option<&mntk_matroska::TrackInfo> {
+    tracks
+        .iter()
+        .find(|track| track.is_bitmap_subtitle() && track.enabled && !track.forced)
+        .or_else(|| {
+            tracks
+                .iter()
+                .find(|track| track.is_bitmap_subtitle() && track.enabled)
+        })
+        .or_else(|| tracks.iter().find(|track| track.is_bitmap_subtitle()))
 }
 
 /// Identifies the series the files belong to.
@@ -657,6 +682,7 @@ mod tests {
             llm_timeout: None,
             subtitle_chars: None,
             name_density: None,
+            rustitles: None,
         }
     }
 

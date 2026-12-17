@@ -4,6 +4,7 @@
 
 mod cli;
 mod movie;
+mod ocr;
 mod sources;
 mod tui;
 mod tv;

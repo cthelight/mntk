@@ -3,7 +3,8 @@
 //! Extracts text subtitle tracks from MKV files without any external
 //! tools: list the tracks, pick a text one (`S_TEXT/UTF8`, `S_TEXT/ASS`,
 //! ...), and pull its cues out as plain text. Bitmap subtitles (PGS,
-//! VobSub) are listed but not decoded — OCR is not implemented. The file's
+//! VobSub) are listed but not decoded here — the CLI shells those out to
+//! rustitles for OCR. The file's
 //! own length is available too, as matching context.
 //!
 //! ```no_run

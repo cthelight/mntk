@@ -256,6 +256,15 @@ pub struct TvOpts {
     /// built-in cap applies.
     #[arg(long)]
     pub subtitle_chars: Option<usize>,
+
+    /// Path to the rustitles binary used for bitmap (PGS/VobSub) subtitles.
+    ///
+    /// Files whose only subtitles are bitmaps are converted with
+    /// rustitles — an OCR tool that needs Tesseract — and matched like
+    /// any other. Without this flag, `rustitles` is looked up on the
+    /// PATH.
+    #[arg(long, value_name = "PATH")]
+    pub rustitles: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -400,6 +409,8 @@ mod tests {
         assert!(opts.name_density.is_none());
         // Unset: the transport's 30-second default applies.
         assert!(opts.llm_timeout.is_none());
+        // Unset: rustitles is looked up on the PATH.
+        assert!(opts.rustitles.is_none());
     }
 
     #[test]
@@ -430,6 +441,8 @@ mod tests {
             "300",
             "--subtitle-chars",
             "8000",
+            "--rustitles",
+            "/usr/local/bin/rustitles",
         ]);
 
         assert_eq!(
@@ -455,6 +468,10 @@ mod tests {
         assert_eq!(opts.llm_api_key.as_deref(), Some("sk-test-key"));
         assert_eq!(opts.llm_timeout, Some(300));
         assert_eq!(opts.subtitle_chars, Some(8000));
+        assert_eq!(
+            opts.rustitles,
+            Some(PathBuf::from("/usr/local/bin/rustitles"))
+        );
     }
 
     #[test]
