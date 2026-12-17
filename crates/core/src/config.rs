@@ -319,10 +319,13 @@ mod tests {
 
     impl TempFile {
         fn new(name: &str, contents: &str) -> Self {
+            // Tests run in parallel threads, so the path must be unique
+            // per call even when two tests share a name.
+            static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
-                "mntk-config-test-{}-{}",
-                std::process::id(),
-                name
+                "mntk-config-test-{}-{name}-{unique}",
+                std::process::id()
             ));
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("config.yaml");
