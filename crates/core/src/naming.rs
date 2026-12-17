@@ -130,17 +130,93 @@ pub fn series_dir_name(series: &SeriesSearchResult) -> String {
     sanitize(&base_name(&series.title, series.year))
 }
 
+/// How much metadata an episode file name carries.
+///
+/// The ladder runs from [`NameDensity::SuperVerbose`] (show, year, episode
+/// code, episode title, IMDB id) down to [`NameDensity::SuperDense`] (just
+/// the word "Episode" and the code). The show and season directories are
+/// the same at every level — media servers need that shape — only the file
+/// name varies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NameDensity {
+    /// `Breaking Bad (2008) - S01E02 - Pilot [imdbid-tt0903747].mkv`
+    SuperVerbose,
+    /// `Breaking Bad (2008) - S01E02 - Pilot.mkv`
+    Verbose,
+    /// `Breaking Bad - S01E02 - Pilot.mkv`
+    Standard,
+    /// `Breaking Bad - S01E02.mkv`
+    Dense,
+    /// `Episode S01E02.mkv`
+    #[default]
+    SuperDense,
+}
+
+impl NameDensity {
+    /// The canonical name, as spelled by the `--name-density` flag and the
+    /// config file's `tv.name_density`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NameDensity::SuperVerbose => "superverbose",
+            NameDensity::Verbose => "verbose",
+            NameDensity::Standard => "standard",
+            NameDensity::Dense => "dense",
+            NameDensity::SuperDense => "superdense",
+        }
+    }
+
+    /// Whether the file name carries the episode title.
+    fn shows_episode_title(self) -> bool {
+        matches!(
+            self,
+            NameDensity::SuperVerbose | NameDensity::Verbose | NameDensity::Standard
+        )
+    }
+
+    /// Whether the `[imdbid-…]` tag may be embedded at all: only the top
+    /// of the ladder carries it, so every level stays distinct.
+    fn shows_imdb_id(self) -> bool {
+        matches!(self, NameDensity::SuperVerbose)
+    }
+}
+
+impl std::str::FromStr for NameDensity {
+    type Err = ();
+
+    /// Accepts the canonical names case-insensitively, with or without a
+    /// hyphen (`super-verbose`, `SUPERDENSE`, ...), for config files.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let canonical: String = s
+            .chars()
+            .filter(|c| *c != '-')
+            .flat_map(char::to_lowercase)
+            .collect();
+        match canonical.as_str() {
+            "superverbose" => Ok(NameDensity::SuperVerbose),
+            "verbose" => Ok(NameDensity::Verbose),
+            "standard" => Ok(NameDensity::Standard),
+            "dense" => Ok(NameDensity::Dense),
+            "superdense" => Ok(NameDensity::SuperDense),
+            _ => Err(()),
+        }
+    }
+}
+
 /// Computes the directory and file names for moving one episode file (or a
-/// multi-episode file) into the Jellyfin/Plex TV layout:
+/// multi-episode file) into the Jellyfin/Plex TV layout.
 ///
-/// `<Show (Year)>/Season NN/<Show (Year)> - S01E02 - <Title> [imdbid-ttXXXXXXX].<ext>`
+/// The directories are always `<Show (Year)>/Season NN/` — media servers
+/// need that shape — while `density` picks the file name's verbosity, from
+/// [`NameDensity::SuperVerbose`]
+/// (`<Show (Year)> - S01E02 - <Title> [imdbid-…].<ext>`) down to
+/// [`NameDensity::SuperDense`] (`Episode S01E02.<ext>`).
 ///
-/// `episodes` are the episodes the file contains, in season order; the first
-/// one supplies the title and the episode code. A file with several episodes
-/// gets the scene-standard multi-episode code `S01E02E03`.
+/// `episodes` are the episodes the file contains, in season order; the
+/// first one supplies the title. A file with several episodes gets the
+/// scene-standard multi-episode code `S01E02E03`.
 ///
-/// The IMDB id tag is embedded only when `embed_imdb_id` is set and `imdb_id`
-/// is a well-formed IMDB id.
+/// The IMDB id tag is embedded only at [`NameDensity::SuperVerbose`], and
+/// only when `embed_imdb_id` is set and `imdb_id` is a well-formed IMDB id.
 pub fn plan_episode_rename(
     source: &Path,
     series: &SeriesSearchResult,
@@ -148,6 +224,7 @@ pub fn plan_episode_rename(
     episodes: &[EpisodeInfo],
     imdb_id: Option<&str>,
     embed_imdb_id: bool,
+    density: NameDensity,
 ) -> EpisodeRenamePlan {
     let show_dir = series_dir_name(series);
     let season_dir = format!("Season {season:02}");
@@ -157,16 +234,26 @@ pub fn plan_episode_rename(
         .expect("an episode rename needs at least one episode");
     let code = episode_code(season, episodes);
 
-    let mut stem = format!("{show_dir} - S{code}");
-    if let Some(title) = first
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
+    let mut stem = match density {
+        NameDensity::SuperVerbose | NameDensity::Verbose => format!("{show_dir} - S{code}"),
+        NameDensity::Standard | NameDensity::Dense => {
+            format!("{} - S{code}", sanitize(&series.title))
+        }
+        NameDensity::SuperDense => format!("Episode S{code}"),
+    };
+    if density.shows_episode_title()
+        && let Some(title) = first
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
     {
         stem.push_str(&format!(" - {}", sanitize(title)));
     }
-    if embed_imdb_id && let Some(id) = imdb_id.filter(|id| is_valid_imdb_id(id)) {
+    if density.shows_imdb_id()
+        && embed_imdb_id
+        && let Some(id) = imdb_id.filter(|id| is_valid_imdb_id(id))
+    {
         // Normalize to lowercase: that is the canonical form.
         stem.push_str(&format!(" [imdbid-{}]", id.to_ascii_lowercase()));
     }
@@ -369,6 +456,7 @@ mod tests {
             &[episode(2, Some("The Cat's in the Bag..."), None)],
             Some("tt0903747"),
             true,
+            NameDensity::SuperVerbose,
         );
         assert_eq!(plan.show_dir, "Breaking Bad (2008)");
         assert_eq!(plan.season_dir, "Season 01");
@@ -394,6 +482,7 @@ mod tests {
             &[episode(2, Some("One"), None), episode(3, Some("Two"), None)],
             Some("tt0903747"),
             true,
+            NameDensity::SuperVerbose,
         );
         // The title comes from the first episode only.
         assert_eq!(
@@ -411,6 +500,7 @@ mod tests {
             &[episode(12, None, None)],
             None,
             false,
+            NameDensity::SuperVerbose,
         );
         assert_eq!(plan.show_dir, "Some Show");
         assert_eq!(plan.season_dir, "Season 03");
@@ -426,6 +516,7 @@ mod tests {
             &[episode(1, Some("Pilot"), None)],
             Some("not-an-id"),
             true,
+            NameDensity::SuperVerbose,
         );
         assert_eq!(plan.file_name, "Some Show (2020) - S01E01 - Pilot.mkv");
     }
@@ -452,6 +543,7 @@ mod tests {
             &[episode(9, Some("Nine"), None)],
             None,
             false,
+            NameDensity::SuperVerbose,
         );
         assert_eq!(plan.season_dir, "Season 07");
         assert_eq!(plan.file_name, "Show (2000) - S07E09 - Nine.mkv");
@@ -464,6 +556,7 @@ mod tests {
             &[episode(105, None, None)],
             None,
             false,
+            NameDensity::SuperVerbose,
         );
         assert!(plan.file_name.contains("S01E105"), "{}", plan.file_name);
     }
@@ -477,11 +570,130 @@ mod tests {
             &[episode(1, Some("Pilot: Part 1/2"), None)],
             None,
             false,
+            NameDensity::SuperVerbose,
         );
         assert_eq!(plan.show_dir, "Show_ The Reboot _2020_");
         assert_eq!(
             plan.file_name,
             "Show_ The Reboot _2020_ - S01E01 - Pilot_ Part 1_2.mkv"
         );
+    }
+
+    #[test]
+    fn episode_plan_honours_the_density_ladder() {
+        let file = Path::new("file.mkv");
+        let series = series("Breaking Bad", Some(2008));
+        let episodes = [
+            episode(1, Some("Pilot"), None),
+            episode(2, Some("The Cat's in the Bag..."), None),
+        ];
+        let plan = |density| {
+            plan_episode_rename(
+                file,
+                &series,
+                1,
+                &episodes,
+                Some("tt0903747"),
+                true,
+                density,
+            )
+        };
+
+        assert_eq!(
+            plan(NameDensity::SuperVerbose).file_name,
+            "Breaking Bad (2008) - S01E01E02 - Pilot [imdbid-tt0903747].mkv"
+        );
+        assert_eq!(
+            plan(NameDensity::Verbose).file_name,
+            "Breaking Bad (2008) - S01E01E02 - Pilot.mkv"
+        );
+        assert_eq!(
+            plan(NameDensity::Standard).file_name,
+            "Breaking Bad - S01E01E02 - Pilot.mkv"
+        );
+        assert_eq!(
+            plan(NameDensity::Dense).file_name,
+            "Breaking Bad - S01E01E02.mkv"
+        );
+        assert_eq!(
+            plan(NameDensity::SuperDense).file_name,
+            "Episode S01E01E02.mkv"
+        );
+
+        // The directories never change with density.
+        for density in [
+            NameDensity::SuperVerbose,
+            NameDensity::Verbose,
+            NameDensity::Standard,
+            NameDensity::Dense,
+            NameDensity::SuperDense,
+        ] {
+            let plan = plan(density);
+            assert_eq!(plan.show_dir, "Breaking Bad (2008)");
+            assert_eq!(plan.season_dir, "Season 01");
+        }
+    }
+
+    #[test]
+    fn episode_plan_single_episode_at_superdense() {
+        let plan = plan_episode_rename(
+            Path::new("file.mkv"),
+            &series("Breaking Bad", Some(2008)),
+            4,
+            &[episode(1, Some("Pilot"), None)],
+            Some("tt0903747"),
+            true,
+            NameDensity::SuperDense,
+        );
+        assert_eq!(plan.file_name, "Episode S04E01.mkv");
+    }
+
+    #[test]
+    fn episode_plan_dense_levels_never_embed_the_imdb_id() {
+        // Even with embedding on, the tag stays out of the denser names.
+        for density in [
+            NameDensity::Standard,
+            NameDensity::Dense,
+            NameDensity::SuperDense,
+        ] {
+            let plan = plan_episode_rename(
+                Path::new("file.mkv"),
+                &series("Some Show", Some(2020)),
+                1,
+                &[episode(1, Some("Pilot"), None)],
+                Some("tt0903747"),
+                true,
+                density,
+            );
+            assert!(
+                !plan.file_name.contains("imdbid"),
+                "{density:?} must not carry the tag: {}",
+                plan.file_name
+            );
+        }
+    }
+
+    #[test]
+    fn superdense_is_the_default_density() {
+        assert_eq!(NameDensity::default(), NameDensity::SuperDense);
+    }
+
+    #[test]
+    fn name_density_parses_flag_and_config_spellings() {
+        assert_eq!(
+            "superdense".parse::<NameDensity>(),
+            Ok(NameDensity::SuperDense)
+        );
+        assert_eq!(
+            "Super-Dense".parse::<NameDensity>(),
+            Ok(NameDensity::SuperDense)
+        );
+        assert_eq!(
+            "SUPERVERBOSE".parse::<NameDensity>(),
+            Ok(NameDensity::SuperVerbose)
+        );
+        assert_eq!("standard".parse::<NameDensity>(), Ok(NameDensity::Standard));
+        assert!("ultra".parse::<NameDensity>().is_err());
+        assert_eq!(NameDensity::SuperDense.as_str(), "superdense");
     }
 }

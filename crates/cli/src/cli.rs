@@ -119,6 +119,43 @@ pub struct MovieOpts {
     pub no_imdb_id: bool,
 }
 
+/// File-name density for `mntk tv` renames.
+///
+/// The ladder runs from [`NameDensity::SuperVerbose`] (show, year, code,
+/// title, IMDB id) down to [`NameDensity::SuperDense`] (just `Episode
+/// S01E02`); the show and season directories are the same at every level.
+/// The names double as the config file's `tv.name_density` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum NameDensity {
+    /// `Breaking Bad (2008) - S01E02 - Pilot [imdbid-tt0903747].mkv`
+    #[value(name = "superverbose", alias = "super-verbose")]
+    SuperVerbose,
+    /// `Breaking Bad (2008) - S01E02 - Pilot.mkv`
+    #[value(name = "verbose")]
+    Verbose,
+    /// `Breaking Bad - S01E02 - Pilot.mkv`
+    #[value(name = "standard")]
+    Standard,
+    /// `Breaking Bad - S01E02.mkv`
+    #[value(name = "dense")]
+    Dense,
+    /// `Episode S01E02.mkv` (the default)
+    #[value(name = "superdense", alias = "super-dense")]
+    SuperDense,
+}
+
+impl From<NameDensity> for mntk_core::naming::NameDensity {
+    fn from(density: NameDensity) -> Self {
+        match density {
+            NameDensity::SuperVerbose => mntk_core::naming::NameDensity::SuperVerbose,
+            NameDensity::Verbose => mntk_core::naming::NameDensity::Verbose,
+            NameDensity::Standard => mntk_core::naming::NameDensity::Standard,
+            NameDensity::Dense => mntk_core::naming::NameDensity::Dense,
+            NameDensity::SuperDense => mntk_core::naming::NameDensity::SuperDense,
+        }
+    }
+}
+
 /// Options for `mntk tv`.
 ///
 /// The command takes one or more MKV files or directories (scanned
@@ -166,6 +203,15 @@ pub struct TvOpts {
     /// Do not embed the "[imdbid-ttXXXXXXX]" tag in the file name.
     #[arg(long)]
     pub no_imdb_id: bool,
+
+    /// File-name density for the renamed episodes.
+    ///
+    /// From `superverbose` (`Breaking Bad (2008) - S01E02 - Pilot
+    /// [imdbid-…].mkv`) down to `superdense` (`Episode S01E02.mkv`, the
+    /// default). Overrides the config file's `tv.name_density`; the IMDB
+    /// id tag only appears at `superverbose`.
+    #[arg(long, value_enum)]
+    pub name_density: Option<NameDensity>,
 
     /// OpenAI-compatible LLM base URL (e.g. `http://localhost:11434/v1`).
     ///
@@ -338,6 +384,8 @@ mod tests {
         // Unset: the config file's `tv.subtitle_chars` (or the built-in
         // cap) applies.
         assert!(opts.subtitle_chars.is_none());
+        // Unset: superdense applies.
+        assert!(opts.name_density.is_none());
     }
 
     #[test]
@@ -356,6 +404,8 @@ mod tests {
             "--dry-run",
             "--force",
             "--no-imdb-id",
+            "--name-density",
+            "dense",
             "--llm-base-url",
             "http://localhost:11434/v1",
             "--llm-model",
@@ -380,6 +430,7 @@ mod tests {
         assert!(opts.dry_run);
         assert!(opts.force);
         assert!(opts.no_imdb_id);
+        assert_eq!(opts.name_density, Some(NameDensity::Dense));
         assert_eq!(
             opts.llm_base_url.as_deref(),
             Some("http://localhost:11434/v1")

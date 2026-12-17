@@ -185,6 +185,7 @@ mntk tv [OPTIONS] <FILES>...
 | `--dry-run` | Print the rename plans without touching anything. |
 | `--force` | Overwrite an existing file at a destination. |
 | `--no-imdb-id` | Do not embed the `[imdbid-…]` tag in the file name. |
+| `--name-density <LEVEL>` | File-name density: `superdense` (default), `dense`, `standard`, `verbose`, or `superverbose`. Overrides `tv.name_density`; see the table below. |
 | `--llm-base-url <URL>` | OpenAI-compatible endpoint, e.g. `http://localhost:11434/v1`. Overrides `MNTK_LLM_BASE_URL` and `llm.base_url`. No default. |
 | `--llm-model <MODEL>` | Model name to request. Overrides `MNTK_LLM_MODEL` and `llm.model`. No default. |
 | `--llm-api-key <KEY>` | API key for the endpoint, sent as an `Authorization: Bearer` header. Overrides `MNTK_LLM_API_KEY` and `llm.api_key`. Optional — local endpoints need no auth. |
@@ -192,6 +193,23 @@ mntk tv [OPTIONS] <FILES>...
 
 Series selection, the season prompt, and the rename preview use the same
 dialog TUI as `mntk movie`.
+
+### Name density
+
+The directory layout (`<Show (Year)>/Season NN/`) is fixed — media servers
+need that shape — but the file name comes in five densities, chosen with
+`--name-density` or `tv.name_density` (default `superdense`):
+
+| Preset | Single episode | Multi-episode |
+|---|---|---|
+| `superverbose` | `Breaking Bad (2008) - S01E02 - Hit the Monkey [imdbid-tt0903747].mkv` | `… - S01E02E03 - Hit the Monkey [imdbid-…].mkv` |
+| `verbose` | `Breaking Bad (2008) - S01E02 - Hit the Monkey.mkv` | `… - S01E02E03 - Hit the Monkey.mkv` |
+| `standard` | `Breaking Bad - S01E02 - Hit the Monkey.mkv` | `… - S01E02E03 - Hit the Monkey.mkv` |
+| `dense` | `Breaking Bad - S01E02.mkv` | `Breaking Bad - S01E02E03.mkv` |
+| `superdense` | `Episode S01E02.mkv` | `Episode S01E02E03.mkv` |
+
+The `[imdbid-…]` tag only appears at `superverbose`; there `--no-imdb-id`
+and `embed_imdb_id: false` still suppress it.
 
 ### Examples
 
@@ -234,6 +252,7 @@ llm:
   api_key: "sk-..."                      # optional; sent as a Bearer token
 tv:
   subtitle_chars: 24000                  # subtitle budget per request; --subtitle-chars overrides
+  name_density: superdense               # superdense | dense | standard | verbose | superverbose
 ```
 
 A missing file is fine — everything except the LLM settings has a default.

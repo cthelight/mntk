@@ -6,7 +6,11 @@
 //! file may hold several episodes — and renames the file into the
 //! Jellyfin/Plex TV layout:
 //!
-//! `<Show (Year)>/Season NN/<Show (Year)> - S01E02 - <Episode Title> [imdbid-ttXXXXXXX].<ext>`
+//! `<Show (Year)>/Season NN/<file name>.<ext>`
+//!
+//! The file name's shape follows the density preset (`--name-density` or
+//! `tv.name_density`, default `superdense`): `Episode S01E02.mkv` up to
+//! `<Show (Year)> - S01E02 - <Episode Title> [imdbid-ttXXXXXXX].<ext>`.
 //!
 //! Files the LLM cannot identify confidently — or whose claimed episodes
 //! conflict with an earlier file — are reported and left in place.
@@ -16,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use mntk_core::config::{self, Config, LLM_BASE_URL_ENV, LLM_MODEL_ENV};
-use mntk_core::naming::plan_episode_rename;
+use mntk_core::naming::{NameDensity, plan_episode_rename};
 use mntk_core::source::{EpisodeInfo, SeriesSearchResult, SeriesSource};
 use mntk_matcher_llm::{
     DEFAULT_SUBTITLE_CHAR_CAP, LlmMatcher, MatchRequest, MatchResult, truncate_subtitle,
@@ -44,6 +48,7 @@ pub fn run(opts: TvOpts, global: GlobalOpts) -> Result<()> {
 
     let embed_imdb_id = config.embed_imdb_id && !opts.no_imdb_id;
     let subtitle_chars = subtitle_chars(&opts, &config);
+    let density = name_density(&opts, &config)?;
     let base =
         std::env::current_dir().context("failed to determine the current working directory")?;
 
@@ -77,6 +82,7 @@ pub fn run(opts: TvOpts, global: GlobalOpts) -> Result<()> {
             imdb_id.as_deref(),
             embed_imdb_id,
             subtitle_chars,
+            density,
             &matcher,
             &opts,
             &base,
@@ -115,6 +121,7 @@ fn process_file(
     imdb_id: Option<&str>,
     embed_imdb_id: bool,
     subtitle_chars: usize,
+    density: NameDensity,
     matcher: &LlmMatcher,
     opts: &TvOpts,
     base: &Path,
@@ -144,7 +151,15 @@ fn process_file(
         Err(reason) => return skip(file, &reason),
     };
 
-    let plan = plan_episode_rename(file, series, season, &matched, imdb_id, embed_imdb_id);
+    let plan = plan_episode_rename(
+        file,
+        series,
+        season,
+        &matched,
+        imdb_id,
+        embed_imdb_id,
+        density,
+    );
     let target = plan.target_file(base);
     if target.exists() && !opts.force {
         return skip(
@@ -513,6 +528,22 @@ fn subtitle_chars(opts: &TvOpts, config: &Config) -> usize {
         .unwrap_or(DEFAULT_SUBTITLE_CHAR_CAP)
 }
 
+/// The file-name density for renames: the `--name-density` flag, then the
+/// config file's `tv.name_density`, then the built-in default (superdense).
+fn name_density(opts: &TvOpts, config: &Config) -> Result<NameDensity> {
+    if let Some(density) = opts.name_density {
+        return Ok(density.into());
+    }
+    if let Some(raw) = config.tv.name_density.as_deref() {
+        return raw.parse().map_err(|_| {
+            anyhow!(
+                "unknown name density {raw:?} in config file (expected one of: superdense, dense, standard, verbose, superverbose)"
+            )
+        });
+    }
+    Ok(NameDensity::default())
+}
+
 /// The first non-blank value, for the CLI > env > config precedence.
 fn first_set(values: [Option<&str>; 3]) -> Option<String> {
     values
@@ -608,6 +639,7 @@ mod tests {
             llm_model: None,
             llm_api_key: None,
             subtitle_chars: None,
+            name_density: None,
         }
     }
 
@@ -624,6 +656,7 @@ mod tests {
         let config = Config {
             tv: TvConfig {
                 subtitle_chars: Some(2000),
+                ..TvConfig::default()
             },
             ..config
         };
@@ -632,6 +665,43 @@ mod tests {
         // ...and without it, the config file's value applies.
         opts.subtitle_chars = None;
         assert_eq!(subtitle_chars(&opts, &config), 2000);
+    }
+
+    #[test]
+    fn name_density_prefers_flag_then_config_then_default() {
+        let mut opts = tv_opts(None, false);
+        let config = Config::default();
+
+        // Neither set: superdense.
+        assert_eq!(
+            name_density(&opts, &config).unwrap(),
+            NameDensity::SuperDense
+        );
+
+        // The flag beats the config file...
+        opts.name_density = Some(crate::cli::NameDensity::Dense);
+        let config = Config {
+            tv: TvConfig {
+                name_density: Some("verbose".to_string()),
+                ..TvConfig::default()
+            },
+            ..config
+        };
+        assert_eq!(name_density(&opts, &config).unwrap(), NameDensity::Dense);
+
+        // ...and without it, the config file's value applies.
+        opts.name_density = None;
+        assert_eq!(name_density(&opts, &config).unwrap(), NameDensity::Verbose);
+
+        // An unknown config value is an error, not a silent fallback.
+        let config = Config {
+            tv: TvConfig {
+                name_density: Some("ultra".to_string()),
+                ..TvConfig::default()
+            },
+            ..config
+        };
+        assert!(name_density(&opts, &config).is_err());
     }
 
     #[test]

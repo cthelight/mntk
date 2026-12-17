@@ -94,6 +94,12 @@ pub struct TvConfig {
     /// set, the CLI's built-in cap applies (core has no dependency on the
     /// matcher crate, so the default value itself lives there).
     pub subtitle_chars: Option<usize>,
+    /// The file-name density for renamed episodes, when set in the config
+    /// file: one of "superverbose", "verbose", "standard", "dense",
+    /// "superdense". The `--name-density` flag overrides it; with neither
+    /// set, superdense applies. Validated where it is used (the CLI), like
+    /// `source`.
+    pub name_density: Option<String>,
 }
 
 impl Default for Config {
@@ -182,6 +188,7 @@ impl Config {
             },
             tv: TvConfig {
                 subtitle_chars: raw.tv.subtitle_chars,
+                name_density: raw.tv.name_density,
             },
         })
     }
@@ -277,6 +284,7 @@ struct RawLlm {
 #[serde(default)]
 struct RawTv {
     subtitle_chars: Option<usize>,
+    name_density: Option<String>,
 }
 
 /// Errors from loading or parsing the configuration.
@@ -400,9 +408,17 @@ mod tests {
     }
 
     #[test]
+    fn tv_name_density_is_parsed() {
+        let file = TempFile::new("tv", "tv:\n  name_density: dense\n");
+        let config = Config::load(Some(file.path())).unwrap();
+        assert_eq!(config.tv.name_density.as_deref(), Some("dense"));
+    }
+
+    #[test]
     fn tv_has_no_default_budget() {
-        // Without a config value the CLI applies its own built-in cap.
+        // Without config values the CLI applies its own built-ins.
         assert_eq!(Config::default().tv.subtitle_chars, None);
+        assert_eq!(Config::default().tv.name_density, None);
     }
 
     #[test]
