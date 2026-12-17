@@ -47,6 +47,8 @@ pub struct Config {
     pub tmdb: TmdbConfig,
     /// Local LLM settings (no defaults: the endpoint must be configured).
     pub llm: LlmConfig,
+    /// `mntk tv`-specific settings.
+    pub tv: TvConfig,
 }
 
 /// OMDB-specific settings.
@@ -84,6 +86,16 @@ pub struct LlmConfig {
     pub api_key: Option<String>,
 }
 
+/// `mntk tv`-specific settings.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TvConfig {
+    /// The subtitle-text budget per matching request, when set in the
+    /// config file. The `--subtitle-chars` flag overrides it; with neither
+    /// set, the CLI's built-in cap applies (core has no dependency on the
+    /// matcher crate, so the default value itself lives there).
+    pub subtitle_chars: Option<usize>,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -92,6 +104,7 @@ impl Default for Config {
             omdb: OmdbConfig::default(),
             tmdb: TmdbConfig::default(),
             llm: LlmConfig::default(),
+            tv: TvConfig::default(),
         }
     }
 }
@@ -167,6 +180,9 @@ impl Config {
                 model: nonempty(raw.llm.model),
                 api_key: nonempty(raw.llm.api_key),
             },
+            tv: TvConfig {
+                subtitle_chars: raw.tv.subtitle_chars,
+            },
         })
     }
 }
@@ -232,6 +248,7 @@ struct RawConfig {
     omdb: RawOmdb,
     tmdb: RawTmdb,
     llm: RawLlm,
+    tv: RawTv,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -254,6 +271,12 @@ struct RawLlm {
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawTv {
+    subtitle_chars: Option<usize>,
 }
 
 /// Errors from loading or parsing the configuration.
@@ -367,6 +390,19 @@ mod tests {
         assert!(config.llm.model.is_none());
         // The API key is optional: a local endpoint needs no auth.
         assert!(config.llm.api_key.is_none());
+    }
+
+    #[test]
+    fn tv_subtitle_chars_is_parsed() {
+        let file = TempFile::new("tv", "tv:\n  subtitle_chars: 60000\n");
+        let config = Config::load(Some(file.path())).unwrap();
+        assert_eq!(config.tv.subtitle_chars, Some(60_000));
+    }
+
+    #[test]
+    fn tv_has_no_default_budget() {
+        // Without a config value the CLI applies its own built-in cap.
+        assert_eq!(Config::default().tv.subtitle_chars, None);
     }
 
     #[test]

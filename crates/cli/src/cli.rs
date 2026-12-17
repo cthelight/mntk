@@ -193,9 +193,11 @@ pub struct TvOpts {
     /// Maximum subtitle characters sent to the LLM.
     ///
     /// Longer text is trimmed head and tail (both ends identify an
-    /// episode); the middle is replaced by an omission marker.
-    #[arg(long, default_value_t = mntk_matcher_llm::DEFAULT_SUBTITLE_CHAR_CAP)]
-    pub subtitle_chars: usize,
+    /// episode); the middle is replaced by an omission marker. Overrides
+    /// the config file's `tv.subtitle_chars`; with neither set, a
+    /// built-in cap applies.
+    #[arg(long)]
+    pub subtitle_chars: Option<usize>,
 }
 
 #[cfg(test)]
@@ -333,10 +335,9 @@ mod tests {
         assert!(opts.llm_base_url.is_none());
         assert!(opts.llm_model.is_none());
         assert!(opts.llm_api_key.is_none());
-        assert_eq!(
-            opts.subtitle_chars,
-            mntk_matcher_llm::DEFAULT_SUBTITLE_CHAR_CAP
-        );
+        // Unset: the config file's `tv.subtitle_chars` (or the built-in
+        // cap) applies.
+        assert!(opts.subtitle_chars.is_none());
     }
 
     #[test]
@@ -385,7 +386,7 @@ mod tests {
         );
         assert_eq!(opts.llm_model.as_deref(), Some("llama3"));
         assert_eq!(opts.llm_api_key.as_deref(), Some("sk-test-key"));
-        assert_eq!(opts.subtitle_chars, 8000);
+        assert_eq!(opts.subtitle_chars, Some(8000));
     }
 
     #[test]

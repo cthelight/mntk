@@ -18,7 +18,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use mntk_core::config::{self, Config, LLM_BASE_URL_ENV, LLM_MODEL_ENV};
 use mntk_core::naming::plan_episode_rename;
 use mntk_core::source::{EpisodeInfo, SeriesSearchResult, SeriesSource};
-use mntk_matcher_llm::{LlmMatcher, MatchRequest, MatchResult, truncate_subtitle};
+use mntk_matcher_llm::{
+    DEFAULT_SUBTITLE_CHAR_CAP, LlmMatcher, MatchRequest, MatchResult, truncate_subtitle,
+};
 
 use crate::cli::{GlobalOpts, Source, TvOpts};
 use crate::movie::{Interrupted, derive_query, is_interactive, move_file};
@@ -41,6 +43,7 @@ pub fn run(opts: TvOpts, global: GlobalOpts) -> Result<()> {
     let matcher = build_matcher(&opts, &config)?;
 
     let embed_imdb_id = config.embed_imdb_id && !opts.no_imdb_id;
+    let subtitle_chars = subtitle_chars(&opts, &config);
     let base =
         std::env::current_dir().context("failed to determine the current working directory")?;
 
@@ -73,6 +76,7 @@ pub fn run(opts: TvOpts, global: GlobalOpts) -> Result<()> {
             &episodes,
             imdb_id.as_deref(),
             embed_imdb_id,
+            subtitle_chars,
             &matcher,
             &opts,
             &base,
@@ -110,13 +114,14 @@ fn process_file(
     episodes: &[EpisodeInfo],
     imdb_id: Option<&str>,
     embed_imdb_id: bool,
+    subtitle_chars: usize,
     matcher: &LlmMatcher,
     opts: &TvOpts,
     base: &Path,
     claimed: &mut HashSet<u32>,
 ) -> Result<bool> {
     let subtitles = extract_text(file)?;
-    let text = truncate_subtitle(&subtitles, opts.subtitle_chars);
+    let text = truncate_subtitle(&subtitles, subtitle_chars);
     // The file's length is matching context, not a requirement: a file
     // that declares no usable duration still gets matched, just without
     // that hint.
@@ -499,6 +504,15 @@ fn build_matcher(opts: &TvOpts, config: &Config) -> Result<LlmMatcher> {
     Ok(LlmMatcher::new(base_url, model, api_key))
 }
 
+/// The subtitle-text budget per matching request: the `--subtitle-chars`
+/// flag, then the config file's `tv.subtitle_chars`, then the built-in
+/// cap.
+fn subtitle_chars(opts: &TvOpts, config: &Config) -> usize {
+    opts.subtitle_chars
+        .or(config.tv.subtitle_chars)
+        .unwrap_or(DEFAULT_SUBTITLE_CHAR_CAP)
+}
+
 /// The first non-blank value, for the CLI > env > config precedence.
 fn first_set(values: [Option<&str>; 3]) -> Option<String> {
     values
@@ -560,6 +574,7 @@ fn is_mkv(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mntk_core::config::TvConfig;
 
     fn episode(number: u32) -> EpisodeInfo {
         EpisodeInfo {
@@ -592,8 +607,31 @@ mod tests {
             llm_base_url: None,
             llm_model: None,
             llm_api_key: None,
-            subtitle_chars: mntk_matcher_llm::DEFAULT_SUBTITLE_CHAR_CAP,
+            subtitle_chars: None,
         }
+    }
+
+    #[test]
+    fn subtitle_chars_prefers_flag_then_config_then_default() {
+        let mut opts = tv_opts(None, false);
+        let config = Config::default();
+
+        // Neither set: the built-in cap.
+        assert_eq!(subtitle_chars(&opts, &config), DEFAULT_SUBTITLE_CHAR_CAP);
+
+        // The flag beats the config file...
+        opts.subtitle_chars = Some(1000);
+        let config = Config {
+            tv: TvConfig {
+                subtitle_chars: Some(2000),
+            },
+            ..config
+        };
+        assert_eq!(subtitle_chars(&opts, &config), 1000);
+
+        // ...and without it, the config file's value applies.
+        opts.subtitle_chars = None;
+        assert_eq!(subtitle_chars(&opts, &config), 2000);
     }
 
     #[test]

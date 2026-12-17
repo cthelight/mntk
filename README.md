@@ -188,7 +188,7 @@ mntk tv [OPTIONS] <FILES>...
 | `--llm-base-url <URL>` | OpenAI-compatible endpoint, e.g. `http://localhost:11434/v1`. Overrides `MNTK_LLM_BASE_URL` and `llm.base_url`. No default. |
 | `--llm-model <MODEL>` | Model name to request. Overrides `MNTK_LLM_MODEL` and `llm.model`. No default. |
 | `--llm-api-key <KEY>` | API key for the endpoint, sent as an `Authorization: Bearer` header. Overrides `MNTK_LLM_API_KEY` and `llm.api_key`. Optional — local endpoints need no auth. |
-| `--subtitle-chars <N>` | Subtitle-text budget per request (default 24000); longer text is trimmed head and tail. |
+| `--subtitle-chars <N>` | Subtitle-text budget per request; overrides `tv.subtitle_chars` (default 24000); longer text is trimmed head and tail. |
 
 Series selection, the season prompt, and the rename preview use the same
 dialog TUI as `mntk movie`.
@@ -232,6 +232,8 @@ llm:
   base_url: "http://localhost:11434/v1"  # OpenAI-compatible endpoint (no default)
   model: "llama3"                        # model name to request (no default)
   api_key: "sk-..."                      # optional; sent as a Bearer token
+tv:
+  subtitle_chars: 24000                  # subtitle budget per request; --subtitle-chars overrides
 ```
 
 A missing file is fine — everything except the LLM settings has a default.
