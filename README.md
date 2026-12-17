@@ -161,9 +161,11 @@ A file holding two episodes gets the scene-standard multi-episode code:
    "Part 2" file often opens with a recap of Part 1 — recap text is not
    new episode content — and that the runtimes must add up to the file's
    length, so a 25-minute file is never reported as holding two 25-minute
-   episodes. The reply must be a JSON object with the episode numbers, a
-   confidence, and a reason; an unparseable reply is retried once with a
-   sterner instruction.
+   episodes. It also tells the model not to overthink: this is a quick
+   lookup, so decide from the dialogue and answer with the JSON at once —
+   no reasoning or preamble. The reply must be a JSON object with the
+   episode numbers, a confidence, and a reason; an unparseable reply is
+   retried once with a sterner instruction.
 3. **Guard rails** — a file is *not* renamed when the LLM identifies no
    episodes, reports confidence below 0.5, claims an episode the season does
    not have, or claims an episode an earlier file already took. Existing

@@ -92,6 +92,8 @@ Reply with ONLY one JSON object in this exact shape:\n\
 appear in the file; an empty list when you cannot tell.\n\
 - \"confidence\": 0.0 to 1.0, how sure you are.\n\
 - \"reason\": one short sentence.\n\n\
+Do not overthink: this is a quick lookup, not an analysis task. Decide \
+from the dialogue and reply with the JSON object at once.\n\n\
 Begin subtitle text.\n",
     );
     prompt.push_str(request.subtitles);
@@ -255,6 +257,29 @@ mod tests {
             prompt.contains("the file's length has to cover every episode"),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn prompt_discourages_overthinking() {
+        let request = MatchRequest {
+            show: "Some Show",
+            year: None,
+            season: 1,
+            episodes: &[],
+            file_duration: None,
+            subtitles: "text",
+        };
+        let prompt = build_prompt(&request);
+
+        // The no-overthinking instruction is always present...
+        assert!(prompt.contains("Do not overthink"), "{prompt}");
+        // ...and sits right before the subtitle text: the last thing the
+        // model reads before it starts generating.
+        let instruction = prompt.find("Do not overthink").expect("instruction");
+        let begin = prompt
+            .find("Begin subtitle text.")
+            .expect("subtitle marker");
+        assert!(instruction < begin, "{prompt}");
     }
 
     #[test]

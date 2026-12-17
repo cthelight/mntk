@@ -7,7 +7,7 @@ use serde::Deserialize;
 use crate::prompt::{MatchRequest, build_prompt};
 
 /// The system message that sets the model's role.
-const SYSTEM_PROMPT: &str = "You identify TV episodes from subtitle text. You reply with a single JSON object and nothing else.";
+const SYSTEM_PROMPT: &str = "You identify TV episodes from subtitle text. You reply with a single JSON object and nothing else: no reasoning, no analysis, no preamble.";
 
 /// One episode identification.
 #[derive(Debug, Clone, PartialEq)]
@@ -424,6 +424,10 @@ mod tests {
         assert_eq!(body["model"], "llama3");
         assert_eq!(body["temperature"], 0);
         assert_eq!(body["messages"][0]["role"], "system");
+        // The system message also forbids reasoning and preamble, not
+        // just non-JSON replies.
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("no reasoning"), "{system}");
         assert_eq!(body["messages"][1]["role"], "user");
         let prompt = body["messages"][1]["content"].as_str().unwrap();
         assert!(prompt.contains("Breaking Bad"), "{prompt}");
