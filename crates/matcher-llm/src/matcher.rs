@@ -4,10 +4,13 @@
 use mntk_core::transport::{Transport, TransportError, UreqTransport};
 use serde::Deserialize;
 
-use crate::prompt::{MatchRequest, build_prompt};
+use crate::prompt::{MatchRequest, SummaryLevel, build_prompt, build_summary_prompt};
 
 /// The system message that sets the model's role.
 const SYSTEM_PROMPT: &str = "You identify TV episodes from subtitle text. You reply with a single JSON object and nothing else: no reasoning, no analysis, no preamble.";
+
+/// The system message for the summarizer's role: prose out, never JSON.
+const SUMMARY_SYSTEM_PROMPT: &str = "You summarize TV episodes from subtitle text. You reply with the summary itself and nothing else: no preamble, no episode numbers, no JSON.";
 
 /// One episode identification.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,9 +36,8 @@ pub enum MatchError {
     #[error("LLM endpoint returned HTTP status {0}")]
     Http(u16),
 
-    /// The reply could not be understood as a match result, even after the
-    /// retry.
-    #[error("could not parse LLM match response: {0}")]
+    /// The reply could not be understood, even after the retry.
+    #[error("could not parse LLM response: {0}")]
     Parse(String),
 }
 
@@ -125,14 +127,22 @@ impl LlmMatcher {
         }
     }
 
-    /// One request/response round trip.
+    /// One matching attempt: one request/response round trip, then the
+    /// JSON parse.
     fn attempt(&self, prompt: &str) -> Result<MatchResult, MatchError> {
+        let content = self.chat(SYSTEM_PROMPT, prompt)?;
+        parse_match_content(&content)
+    }
+
+    /// One request/response round trip: sends `prompt` under the `system`
+    /// role and returns the raw content of the first choice.
+    fn chat(&self, system: &str, prompt: &str) -> Result<String, MatchError> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let body = serde_json::json!({
             "model": self.model,
             "temperature": 0,
             "messages": [
-                { "role": "system", "content": SYSTEM_PROMPT },
+                { "role": "system", "content": system },
                 { "role": "user", "content": prompt },
             ],
         });
@@ -159,7 +169,19 @@ impl LlmMatcher {
             .choices
             .first()
             .ok_or_else(|| MatchError::Parse("endpoint response carried no choices".to_string()))?;
-        parse_match_content(&choice.message.content.as_text())
+        Ok(choice.message.content.as_text())
+    }
+
+    /// Summarizes the subtitle text of one file at the given brevity.
+    ///
+    /// Unlike matching, there is no reply contract to enforce: the model
+    /// answers with prose, so the reply is returned trimmed and never
+    /// retried. Used by `mntk tv --summarize`, whose reader matches the
+    /// summary to episode descriptions by hand.
+    pub fn summarize(&self, subtitles: &str, level: SummaryLevel) -> Result<String, MatchError> {
+        let prompt = build_summary_prompt(subtitles, level);
+        self.chat(SUMMARY_SYSTEM_PROMPT, &prompt)
+            .map(|content| content.trim().to_string())
     }
 }
 
@@ -666,6 +688,84 @@ mod tests {
         let err = matcher
             .match_subtitles(&request("text", &episodes))
             .unwrap_err();
+        assert!(matches!(err, MatchError::Parse(_)), "{err:?}");
+    }
+
+    #[test]
+    fn summarize_sends_a_chat_request() {
+        let mock = MockTransport::with_replies(&[reply("Two men cook meth in an RV.")]);
+        let matcher = matcher(mock.clone());
+        let summary = matcher
+            .summarize("I am the one who knocks.", SummaryLevel::Short)
+            .unwrap();
+
+        assert_eq!(summary, "Two men cook meth in an RV.");
+        // Trailing slash on the base URL is trimmed; the path is appended.
+        assert_eq!(
+            mock.last_url().as_deref(),
+            Some("http://localhost:11434/v1/chat/completions")
+        );
+
+        let body: serde_json::Value =
+            serde_json::from_str(&mock.last_body().expect("a body was sent")).unwrap();
+        assert_eq!(body["model"], "llama3");
+        assert_eq!(body["temperature"], 0);
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("summarize"), "{system}");
+        assert_eq!(body["messages"][1]["role"], "user");
+        let prompt = body["messages"][1]["content"].as_str().unwrap();
+        assert!(prompt.contains("I am the one who knocks."), "{prompt}");
+        // The summary reply is prose: no JSON contract is posed.
+        assert!(!prompt.contains("\"episodes\""), "{prompt}");
+    }
+
+    #[test]
+    fn summarize_level_reaches_the_prompt() {
+        let mock = MockTransport::with_replies(&[reply("A summary.")]);
+        matcher(mock.clone())
+            .summarize("text", SummaryLevel::Detailed)
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&mock.last_body().expect("a body was sent")).unwrap();
+        let prompt = body["messages"][1]["content"].as_str().unwrap();
+        assert!(prompt.contains("paragraphs"), "{prompt}");
+    }
+
+    #[test]
+    fn summarize_trims_surrounding_whitespace() {
+        let matcher = matcher(MockTransport::with_replies(&[reply(
+            "\n  A short summary.\n\n",
+        )]));
+        assert_eq!(
+            matcher.summarize("text", SummaryLevel::Short).unwrap(),
+            "A short summary."
+        );
+    }
+
+    #[test]
+    fn summarize_http_errors_are_not_retried() {
+        let mock = MockTransport::with_status(500);
+        let matcher = matcher(mock.clone());
+        let err = matcher.summarize("text", SummaryLevel::Short).unwrap_err();
+
+        assert!(matches!(err, MatchError::Http(500)), "{err:?}");
+        assert_eq!(mock.requests(), 1);
+    }
+
+    #[test]
+    fn summarize_transport_failures_are_errors() {
+        let matcher = matcher(MockTransport::failing("connection refused"));
+        let err = matcher.summarize("text", SummaryLevel::Short).unwrap_err();
+        match err {
+            MatchError::Transport(detail) => assert_eq!(detail, "connection refused"),
+            other => panic!("expected Transport, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn summarize_empty_choices_is_a_parse_error() {
+        let matcher = matcher(MockTransport::with_replies(&[r#"{"choices": []}"#]));
+        let err = matcher.summarize("text", SummaryLevel::Short).unwrap_err();
         assert!(matches!(err, MatchError::Parse(_)), "{err:?}");
     }
 }

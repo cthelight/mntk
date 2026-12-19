@@ -14,6 +14,12 @@
 //!
 //! Files the LLM cannot identify confidently — or whose claimed episodes
 //! conflict with an earlier file — are reported and left in place.
+//!
+//! A `--summarize` mode skips the match and the rename entirely: each
+//! file's subtitle text goes to the LLM, which writes a summary per file
+//! (`--summary-level` picks the brevity) for the reader to match to
+//! episode descriptions by hand. No series, episode list, or metadata
+//! source is involved.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -23,7 +29,8 @@ use mntk_core::config::{self, Config, LLM_BASE_URL_ENV, LLM_MODEL_ENV};
 use mntk_core::naming::{NameDensity, plan_episode_rename};
 use mntk_core::source::{EpisodeInfo, SeriesSearchResult, SeriesSource};
 use mntk_matcher_llm::{
-    DEFAULT_SUBTITLE_CHAR_CAP, LlmMatcher, MatchRequest, MatchResult, truncate_subtitle,
+    DEFAULT_SUBTITLE_CHAR_CAP, LlmMatcher, MatchRequest, MatchResult, SummaryLevel,
+    truncate_subtitle,
 };
 
 use crate::cli::{GlobalOpts, Source, TvOpts};
@@ -41,11 +48,18 @@ pub fn run(opts: TvOpts, global: GlobalOpts) -> Result<()> {
     }
 
     let config = Config::load(global.config.as_deref())?;
-    let kind = crate::cli::resolve_source(&global, &config)?;
-    let source = crate::sources::build_series_source(kind, &global, &config)?;
     // Checked before any search: a missing LLM config should not cost a
     // round trip to the metadata source.
     let matcher = build_matcher(&opts, &config)?;
+
+    // Summarize mode: no series, no episode list, no rename — the
+    // subtitles go to the LLM and the summaries to stdout.
+    if opts.summarize {
+        return run_summarize(&files, &matcher, &opts, &config);
+    }
+
+    let kind = crate::cli::resolve_source(&global, &config)?;
+    let source = crate::sources::build_series_source(kind, &global, &config)?;
 
     let embed_imdb_id = config.embed_imdb_id && !opts.no_imdb_id;
     let subtitle_chars = subtitle_chars(&opts, &config);
@@ -105,6 +119,58 @@ pub fn run(opts: TvOpts, global: GlobalOpts) -> Result<()> {
         println!("done: {done} renamed, {skipped} skipped");
     }
     Ok(())
+}
+
+/// Summarizes each file's subtitle text instead of matching it.
+///
+/// No series, season, or episode list is involved: the LLM writes a
+/// summary per file — for the reader to match to episode descriptions by
+/// hand. Summaries print to stdout, one block per file; files that fail
+/// are reported on stderr and counted, never fatal on their own.
+fn run_summarize(
+    files: &[PathBuf],
+    matcher: &LlmMatcher,
+    opts: &TvOpts,
+    config: &Config,
+) -> Result<()> {
+    let level = summary_level(opts, config)?;
+    let subtitle_chars = subtitle_chars(opts, config);
+    let tool = rustitles_tool(opts);
+
+    let mut done = 0;
+    let mut failed = 0;
+    for file in files {
+        match summarize_file(file, matcher, level, subtitle_chars, &tool) {
+            Ok(summary) => {
+                println!("== {} ==", file.display());
+                println!("{summary}");
+                println!();
+                done += 1;
+            }
+            Err(error) => {
+                eprintln!("mntk: {}: {error:#}", file.display());
+                failed += 1;
+            }
+        }
+    }
+    println!("summarized: {done} file(s), {failed} failed");
+    Ok(())
+}
+
+/// Extracts one file's subtitle text and has the LLM summarize it at the
+/// chosen brevity.
+fn summarize_file(
+    file: &Path,
+    matcher: &LlmMatcher,
+    level: SummaryLevel,
+    subtitle_chars: usize,
+    tool: &Tool,
+) -> Result<String> {
+    let subtitles = extract_text(file, tool)?;
+    let text = truncate_subtitle(&subtitles, subtitle_chars);
+    matcher
+        .summarize(&text, level)
+        .with_context(|| "summarizing the episode(s) failed")
 }
 
 /// Matches and renames (or plans) one file.
@@ -645,6 +711,22 @@ fn name_density(opts: &TvOpts, config: &Config) -> Result<NameDensity> {
     Ok(NameDensity::default())
 }
 
+/// The summary brevity: the `--summary-level` flag, then the config file's
+/// `tv.summary_level`, then the built-in default (short).
+fn summary_level(opts: &TvOpts, config: &Config) -> Result<SummaryLevel> {
+    if let Some(level) = opts.summary_level {
+        return Ok(level.into());
+    }
+    if let Some(raw) = config.tv.summary_level.as_deref() {
+        return raw.parse().map_err(|_| {
+            anyhow!(
+                "unknown summary level {raw:?} in config file (expected one of: terse, short, medium, detailed)"
+            )
+        });
+    }
+    Ok(SummaryLevel::default())
+}
+
 /// The first non-blank value, for the CLI > env > config precedence.
 fn first_set(values: [Option<&str>; 3]) -> Option<String> {
     values
@@ -756,6 +838,8 @@ mod tests {
             dry_run: false,
             force: false,
             no_imdb_id: false,
+            summarize: false,
+            summary_level: None,
             llm_base_url: None,
             llm_model: None,
             llm_api_key: None,
@@ -894,6 +978,43 @@ mod tests {
             ..config
         };
         assert!(name_density(&opts, &config).is_err());
+    }
+
+    #[test]
+    fn summary_level_prefers_flag_then_config_then_default() {
+        let mut opts = tv_opts(None, false);
+        let config = Config::default();
+
+        // Neither set: short.
+        assert_eq!(summary_level(&opts, &config).unwrap(), SummaryLevel::Short);
+
+        // The flag beats the config file...
+        opts.summary_level = Some(crate::cli::SummaryLevel::Terse);
+        let config = Config {
+            tv: TvConfig {
+                summary_level: Some("detailed".to_string()),
+                ..TvConfig::default()
+            },
+            ..config
+        };
+        assert_eq!(summary_level(&opts, &config).unwrap(), SummaryLevel::Terse);
+
+        // ...and without it, the config file's value applies.
+        opts.summary_level = None;
+        assert_eq!(
+            summary_level(&opts, &config).unwrap(),
+            SummaryLevel::Detailed
+        );
+
+        // An unknown config value is an error, not a silent fallback.
+        let config = Config {
+            tv: TvConfig {
+                summary_level: Some("ultra".to_string()),
+                ..TvConfig::default()
+            },
+            ..config
+        };
+        assert!(summary_level(&opts, &config).is_err());
     }
 
     #[test]

@@ -176,6 +176,34 @@ A file holding two episodes gets the scene-standard multi-episode code:
    destinations are kept unless `--force`. Skipped files are reported and
    left in place; the run ends with a `renamed/skipped` summary.
 
+### Summarize mode
+
+When the LLM struggles to match a file — or you simply want to identify the
+episodes by hand — `--summarize` skips the match (and the rename) entirely:
+each file's subtitle text goes to the LLM, which writes a summary of what
+happens. The summaries print to stdout, one block per file, and you match
+them to the season's episode descriptions yourself.
+
+```sh
+# One summary per file, at the default brevity:
+mntk tv --summarize ~/Downloads/episodes
+
+# Longer summaries, kept for cross-referencing:
+mntk tv --summarize --summary-level detailed bb.s01e02.mkv > summaries.txt
+```
+
+- No series, season, or episode list is involved — and no metadata API key
+  is needed either. The prompt tells the model not to guess episode numbers
+  or titles: the matching is yours.
+- `--summary-level` picks the brevity: `terse` (one sentence), `short` (two
+  or three sentences, the default), `medium` (one paragraph), or `detailed`
+  (several paragraphs). The config file's `tv.summary_level` sets the
+  default.
+- `--subtitle-chars` and the rustitles flags apply as usual — bitmap OCR
+  and audio transcription feed the summaries too.
+- Files that fail (no subtitle or audio track, LLM trouble) are reported on
+  stderr and counted; the run ends with a `summarized/failed` tally.
+
 ### Usage
 
 ```
@@ -192,6 +220,8 @@ mntk tv [OPTIONS] <FILES>...
 | `--dry-run` | Print the rename plans without touching anything. |
 | `--force` | Overwrite an existing file at a destination. |
 | `--no-imdb-id` | Do not embed the `[imdbid-…]` tag in the file name. |
+| `--summarize` | Summarize mode: write a summary of each file's episode(s) from the subtitles instead of matching and renaming — no series, episode list, or metadata key involved. Summaries print to stdout; see *Summarize mode* above. |
+| `--summary-level <LEVEL>` | Brevity of the `--summarize` summaries: `terse`, `short` (default), `medium`, or `detailed`. Overrides `tv.summary_level`; requires `--summarize`. |
 | `--name-density <LEVEL>` | File-name density: `superdense` (default), `dense`, `standard`, `verbose`, or `superverbose`. Overrides `tv.name_density`; see the table below. |
 | `--llm-base-url <URL>` | OpenAI-compatible endpoint, e.g. `http://localhost:11434/v1`. Overrides `MNTK_LLM_BASE_URL` and `llm.base_url`. No default. |
 | `--llm-model <MODEL>` | Model name to request. Overrides `MNTK_LLM_MODEL` and `llm.model`. No default. |
@@ -266,6 +296,7 @@ llm:
   timeout_secs: 300                      # optional; per-request budget (default 30)
 tv:
   subtitle_chars: 24000                  # subtitle budget per request; --subtitle-chars overrides
+  summary_level: short                   # terse | short | medium | detailed; --summary-level overrides
   name_density: superdense               # superdense | dense | standard | verbose | superverbose
 ```
 

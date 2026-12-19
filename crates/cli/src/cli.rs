@@ -157,6 +157,32 @@ impl From<NameDensity> for mntk_core::naming::NameDensity {
     }
 }
 
+/// Brevity of the `--summarize` summaries: from one sentence (`terse`) up
+/// to several paragraphs (`detailed`). The names double as the config
+/// file's `tv.summary_level` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SummaryLevel {
+    /// One sentence (about 20 words).
+    Terse,
+    /// Two or three sentences (about 50 words) — the default.
+    Short,
+    /// One short paragraph (about 100 words).
+    Medium,
+    /// Several paragraphs (about 200 words) covering the main scenes.
+    Detailed,
+}
+
+impl From<SummaryLevel> for mntk_matcher_llm::SummaryLevel {
+    fn from(level: SummaryLevel) -> Self {
+        match level {
+            SummaryLevel::Terse => mntk_matcher_llm::SummaryLevel::Terse,
+            SummaryLevel::Short => mntk_matcher_llm::SummaryLevel::Short,
+            SummaryLevel::Medium => mntk_matcher_llm::SummaryLevel::Medium,
+            SummaryLevel::Detailed => mntk_matcher_llm::SummaryLevel::Detailed,
+        }
+    }
+}
+
 /// Options for `mntk tv`.
 ///
 /// The command takes one or more MKV files or directories (scanned
@@ -214,6 +240,24 @@ pub struct TvOpts {
     /// Do not embed the "[imdbid-ttXXXXXXX]" tag in the file name.
     #[arg(long)]
     pub no_imdb_id: bool,
+
+    /// Summarize each file's episode(s) instead of matching and renaming.
+    ///
+    /// Skips the series search, the episode listing, the LLM match, and
+    /// the rename — no metadata source or API key is involved. Each
+    /// file's subtitle text goes to the LLM, which writes a summary (see
+    /// `--summary-level`) for the reader to match to episode descriptions
+    /// by hand. Summaries print to stdout, one block per file.
+    #[arg(long)]
+    pub summarize: bool,
+
+    /// Brevity of the `--summarize` summaries: `terse`, `short`
+    /// (default), `medium`, or `detailed`.
+    ///
+    /// Overrides the config file's `tv.summary_level`. Requires
+    /// `--summarize`.
+    #[arg(long, value_enum, requires = "summarize")]
+    pub summary_level: Option<SummaryLevel>,
 
     /// File-name density for the renamed episodes.
     ///
@@ -439,6 +483,8 @@ mod tests {
         assert!(!opts.dry_run);
         assert!(!opts.force);
         assert!(!opts.no_imdb_id);
+        assert!(!opts.summarize);
+        assert!(opts.summary_level.is_none());
         assert!(opts.llm_base_url.is_none());
         assert!(opts.llm_model.is_none());
         assert!(opts.llm_api_key.is_none());
@@ -569,6 +615,29 @@ mod tests {
     fn tv_rejects_a_nonpositive_timeout() {
         let result = Cli::try_parse_from(["mntk", "tv", "a.mkv", "--llm-timeout", "0"]);
         assert!(result.is_err(), "the timeout must be at least one second");
+    }
+
+    #[test]
+    fn tv_summarize_flags() {
+        // The bare flag turns the mode on at the default brevity.
+        let (_global, opts) = tv_cli(&["tv", "a.mkv", "--summarize"]);
+        assert!(opts.summarize);
+        assert!(opts.summary_level.is_none());
+
+        // ...and the level flag picks the brevity.
+        let (_global, opts) =
+            tv_cli(&["tv", "a.mkv", "--summarize", "--summary-level", "detailed"]);
+        assert!(opts.summarize);
+        assert_eq!(opts.summary_level, Some(SummaryLevel::Detailed));
+    }
+
+    #[test]
+    fn tv_summary_level_requires_summarize() {
+        let result = Cli::try_parse_from(["mntk", "tv", "a.mkv", "--summary-level", "terse"]);
+        assert!(
+            result.is_err(),
+            "--summary-level without --summarize must not parse"
+        );
     }
 
     #[test]

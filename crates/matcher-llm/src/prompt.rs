@@ -112,6 +112,79 @@ fn describe_length(duration: std::time::Duration) -> String {
     }
 }
 
+/// How much detail a summary should carry.
+///
+/// The names double as the config file's `tv.summary_level` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SummaryLevel {
+    /// One sentence.
+    Terse,
+    /// Two or three sentences — the default.
+    #[default]
+    Short,
+    /// One short paragraph.
+    Medium,
+    /// Several paragraphs covering the main scenes.
+    Detailed,
+}
+
+impl SummaryLevel {
+    /// The length instruction for [`build_summary_prompt`].
+    fn instruction(self) -> &'static str {
+        match self {
+            SummaryLevel::Terse => "one sentence (about 20 words)",
+            SummaryLevel::Short => "two or three sentences (about 50 words)",
+            SummaryLevel::Medium => "one short paragraph (about 100 words)",
+            SummaryLevel::Detailed => {
+                "two to four short paragraphs (about 200 words), covering the main scenes and character beats"
+            }
+        }
+    }
+}
+
+impl std::str::FromStr for SummaryLevel {
+    type Err = ();
+
+    /// Accepts the canonical names case-insensitively, for config files.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "terse" => Ok(SummaryLevel::Terse),
+            "short" => Ok(SummaryLevel::Short),
+            "medium" => Ok(SummaryLevel::Medium),
+            "detailed" => Ok(SummaryLevel::Detailed),
+            _ => Err(()),
+        }
+    }
+}
+
+/// Builds the summarizer prompt: the level's length instruction, the
+/// multi-episode caution, and the subtitle text between explicit markers.
+///
+/// The prompt deliberately withholds the episode list: the reader matches
+/// the summary to episode descriptions by hand, so the model must not
+/// guess episode numbers or titles.
+pub fn build_summary_prompt(subtitles: &str, level: SummaryLevel) -> String {
+    let mut prompt = format!(
+        "The subtitle text below was extracted from one video file of a TV \
+series. The file may contain more than one episode.\n\n\
+Summarize what happens in the subtitle text in {}.\n\n",
+        level.instruction()
+    );
+    prompt.push_str(
+        "- Describe the plot: who does what, the main turns, and how it ends.\n\
+- When the file holds more than one episode, summarize each in turn and say \
+where one ends and the next begins.\n\
+- Do not identify or guess episode numbers or titles: the reader matches the \
+summary to episode descriptions by hand.\n\n\
+Reply with the summary itself only: no title, no preamble, no markdown, no \
+JSON.\n\n\
+Begin subtitle text.\n",
+    );
+    prompt.push_str(subtitles);
+    prompt.push_str("\nEnd subtitle text.");
+    prompt
+}
+
 /// Trims `text` to at most `max_chars` characters, keeping the head and
 /// the tail — subtitles usually identify an episode at both ends — and
 /// marking the omission.
@@ -280,6 +353,64 @@ mod tests {
             .find("Begin subtitle text.")
             .expect("subtitle marker");
         assert!(instruction < begin, "{prompt}");
+    }
+
+    #[test]
+    fn summary_prompt_asks_for_the_level_and_the_text() {
+        let prompt = build_summary_prompt("I am the one who knocks.", SummaryLevel::Short);
+
+        // The level's length instruction is stated...
+        assert!(prompt.contains("two or three sentences"), "{prompt}");
+        // ...the file may hold several episodes...
+        assert!(prompt.contains("more than one episode"), "{prompt}");
+        // ...and the subtitle text sits between the markers, unmodified.
+        assert!(
+            prompt.contains("Begin subtitle text.\nI am the one who knocks.\nEnd subtitle text."),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn summary_prompt_leaves_identification_to_the_reader() {
+        for level in [
+            SummaryLevel::Terse,
+            SummaryLevel::Short,
+            SummaryLevel::Medium,
+            SummaryLevel::Detailed,
+        ] {
+            let prompt = build_summary_prompt("text", level);
+            // The model is told not to guess episodes: the reader does
+            // that by hand, against the episode descriptions.
+            assert!(
+                prompt.contains("Do not identify or guess episode numbers"),
+                "{prompt}"
+            );
+            // No episode-list JSON contract is posed — the reply is prose.
+            assert!(!prompt.contains("\"episodes\""), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn summary_level_parses_config_values() {
+        assert_eq!(SummaryLevel::default(), SummaryLevel::Short);
+        assert_eq!(
+            "terse".parse::<SummaryLevel>().unwrap(),
+            SummaryLevel::Terse
+        );
+        assert_eq!(
+            "SHORT".parse::<SummaryLevel>().unwrap(),
+            SummaryLevel::Short
+        );
+        assert_eq!(
+            " Medium ".parse::<SummaryLevel>().unwrap(),
+            SummaryLevel::Medium
+        );
+        assert_eq!(
+            "detailed".parse::<SummaryLevel>().unwrap(),
+            SummaryLevel::Detailed
+        );
+        assert!("ultra".parse::<SummaryLevel>().is_err());
+        assert!("".parse::<SummaryLevel>().is_err());
     }
 
     #[test]

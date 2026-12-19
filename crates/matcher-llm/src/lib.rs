@@ -9,6 +9,12 @@
 //! goes through [`mntk_core::Transport`], so the matcher is testable
 //! without an endpoint.
 //!
+//! The same client also answers summarize runs (`mntk tv --summarize`):
+//! [`LlmMatcher::summarize`] asks for a short summary of the subtitle
+//! text instead of an episode identification, at a chosen
+//! [`SummaryLevel`], for the reader to match to episode descriptions by
+//! hand.
+//!
 //! ```no_run
 //! use mntk_core::source::EpisodeInfo;
 //! use mntk_matcher_llm::{LlmMatcher, MatchRequest};
@@ -32,4 +38,7 @@ mod matcher;
 mod prompt;
 
 pub use matcher::{LlmMatcher, MatchError, MatchResult};
-pub use prompt::{DEFAULT_SUBTITLE_CHAR_CAP, MatchRequest, build_prompt, truncate_subtitle};
+pub use prompt::{
+    DEFAULT_SUBTITLE_CHAR_CAP, MatchRequest, SummaryLevel, build_prompt, build_summary_prompt,
+    truncate_subtitle,
+};

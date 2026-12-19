@@ -104,6 +104,11 @@ pub struct TvConfig {
     /// set, superdense applies. Validated where it is used (the CLI), like
     /// `source`.
     pub name_density: Option<String>,
+    /// The summary brevity for `--summarize` runs, when set in the config
+    /// file: one of "terse", "short", "medium", "detailed". The
+    /// `--summary-level` flag overrides it; with neither set, short
+    /// applies. Validated where it is used (the CLI), like `source`.
+    pub summary_level: Option<String>,
 }
 
 impl Default for Config {
@@ -194,6 +199,7 @@ impl Config {
             tv: TvConfig {
                 subtitle_chars: raw.tv.subtitle_chars,
                 name_density: raw.tv.name_density,
+                summary_level: raw.tv.summary_level,
             },
         })
     }
@@ -291,6 +297,7 @@ struct RawLlm {
 struct RawTv {
     subtitle_chars: Option<usize>,
     name_density: Option<String>,
+    summary_level: Option<String>,
 }
 
 /// Errors from loading or parsing the configuration.
@@ -433,10 +440,18 @@ mod tests {
     }
 
     #[test]
+    fn tv_summary_level_is_parsed() {
+        let file = TempFile::new("tv", "tv:\n  summary_level: detailed\n");
+        let config = Config::load(Some(file.path())).unwrap();
+        assert_eq!(config.tv.summary_level.as_deref(), Some("detailed"));
+    }
+
+    #[test]
     fn tv_has_no_default_budget() {
         // Without config values the CLI applies its own built-ins.
         assert_eq!(Config::default().tv.subtitle_chars, None);
         assert_eq!(Config::default().tv.name_density, None);
+        assert_eq!(Config::default().tv.summary_level, None);
     }
 
     #[test]
