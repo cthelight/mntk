@@ -257,12 +257,13 @@ pub struct TvOpts {
     #[arg(long)]
     pub subtitle_chars: Option<usize>,
 
-    /// Path to the rustitles binary used for bitmap (PGS/VobSub) subtitles.
+    /// Path to the rustitles binary used for bitmap subtitles and audio.
     ///
-    /// Files whose only subtitles are bitmaps are converted with
-    /// rustitles — an OCR tool that needs Tesseract — and matched like
-    /// any other. Without this flag, `rustitles` is looked up on the
-    /// PATH.
+    /// Files whose only subtitles are bitmaps (PGS/VobSub) are converted
+    /// with rustitles' OCR (needs Tesseract); files with no subtitles at
+    /// all have an audio track transcribed with rustitles'
+    /// speech-to-text (Whisper). Both are matched like any other text.
+    /// Without this flag, `rustitles` is looked up on the PATH.
     #[arg(long, value_name = "PATH")]
     pub rustitles: Option<PathBuf>,
 }

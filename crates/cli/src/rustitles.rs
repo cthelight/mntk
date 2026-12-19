@@ -1,10 +1,16 @@
-//! Short-term OCR support: shelling out to `rustitles` for bitmap
-//! (PGS/VobSub) subtitle tracks, which mntk's Matroska reader lists but
-//! cannot decode itself.
+//! Short-term support for what mntk's own Matroska reader cannot do:
+//! shelling out to `rustitles`.
 //!
-//! `rustitles` converts a track to SRT; this module runs it, strips the
-//! SRT down to plain dialogue lines, and cleans up the temporary file.
-//! The tool needs Tesseract installed on the machine.
+//! Two fallbacks live here, both producing an SRT that is stripped to
+//! plain dialogue lines for the episode matcher:
+//!
+//! - [`bitmap_to_text`] OCRs a bitmap (PGS/VobSub) subtitle track with
+//!   Tesseract;
+//! - [`speech_to_text`] transcribes the file's audio track with Whisper
+//!   (`--speech --vad`), for files that carry no subtitle track at all.
+//!
+//! OCR needs Tesseract installed on the machine; speech-to-text lets
+//! rustitles download its Whisper (and VAD) models on first use.
 
 use std::path::Path;
 use std::process::Command;
@@ -14,26 +20,53 @@ use anyhow::{Context, Result, bail};
 /// Converts `file`'s bitmap subtitle track `track_number` to plain text by
 /// shelling out to `rustitles`.
 ///
-/// The conversion writes a temporary SRT file, which is read, stripped to
-/// plain dialogue lines, and deleted. A missing binary is reported with a
-/// hint about `--rustitles`; a failing conversion surfaces the tool's own
-/// stderr.
+/// The track number is the MKV TrackNumber, which is exactly what
+/// rustitles' `-t` takes; passing it avoids rustitles having to guess
+/// between several bitmap tracks.
 pub fn bitmap_to_text(file: &Path, track_number: u64, rustitles: &Path) -> Result<String> {
+    let track = track_number.to_string();
+    run_rustitles(rustitles, file, "ocr", &["-t", track.as_str()])
+}
+
+/// Transcribes `file`'s audio track `track_number` to plain text by
+/// shelling out to `rustitles --speech`.
+///
+/// The track number is the MKV TrackNumber rustitles' `-t` takes, so
+/// rustitles does not have to choose between several audio tracks
+/// (commentary tracks and the like). `--vad` windows the decode through
+/// voice-activity detection: episodes are routinely longer than the
+/// ~10 minutes where plain whisper decoding drifts.
+pub fn speech_to_text(file: &Path, track_number: u64, rustitles: &Path) -> Result<String> {
+    let track = track_number.to_string();
+    run_rustitles(
+        rustitles,
+        file,
+        "speech",
+        &["--speech", "-t", track.as_str(), "--vad"],
+    )
+}
+
+/// Runs `rustitles` on `file` with `mode_args` — the mode-specific flags
+/// (track selection, `--speech`, `--vad`, ...); `-f srt -o <temp>` is
+/// appended. The SRT it writes is read, stripped to plain dialogue lines,
+/// and the temporary file deleted.
+///
+/// `label` names the conversion in the temporary file's name
+/// (`mntk-<label>-<pid>-<nanos>.srt`), so a leftover says what it was.
+/// A missing binary is reported with a hint about `--rustitles`; a failing
+/// conversion surfaces the tool's own stderr.
+fn run_rustitles(rustitles: &Path, file: &Path, label: &str, mode_args: &[&str]) -> Result<String> {
     // Nanoseconds keep repeated conversions within one run apart.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let output_path =
-        std::env::temp_dir().join(format!("mntk-ocr-{}-{nanos}.srt", std::process::id()));
+        std::env::temp_dir().join(format!("mntk-{label}-{}-{nanos}.srt", std::process::id()));
 
-    // The track number is the MKV TrackNumber, which is exactly what
-    // rustitles' -t takes; passing it avoids rustitles having to guess
-    // between several bitmap tracks.
     let result = Command::new(rustitles)
         .arg(file)
-        .arg("-t")
-        .arg(track_number.to_string())
+        .args(mode_args)
         .arg("-f")
         .arg("srt")
         .arg("-o")
@@ -43,8 +76,7 @@ pub fn bitmap_to_text(file: &Path, track_number: u64, rustitles: &Path) -> Resul
     let output = match result {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!(
-            "rustitles not found at {:?}: install rustitles (with Tesseract), \
-             or pass --rustitles <PATH>",
+            "rustitles not found at {:?}: install rustitles, or pass --rustitles <PATH>",
             rustitles
         ),
         Err(error) => {
@@ -176,7 +208,7 @@ printf '1\n00:00:01,000 --> 00:00:02,000\nFake OCR text.\n' > "$out"
     #[cfg(unix)]
     fn bitmap_to_text_runs_the_tool_and_reads_its_output() {
         let dir =
-            std::env::temp_dir().join(format!("mntk-ocr-itest-{}-success", std::process::id()));
+            std::env::temp_dir().join(format!("mntk-rustitles-itest-{}-ocr", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let tool = fake_rustitles(&dir, "fake-rustitles", FAKE_SUCCESS);
         // A dummy input file: the fake tool never reads it.
@@ -204,11 +236,80 @@ printf '1\n00:00:01,000 --> 00:00:02,000\nFake OCR text.\n' > "$out"
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The script body that records its arguments in `log` and writes a
+    /// known SRT to the path given after -o.
+    #[cfg(unix)]
+    fn fake_speech_tool(dir: &Path, log: &Path) -> PathBuf {
+        let script = format!(
+            r#"out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$arg"; fi
+  prev="$arg"
+done
+printf '%s\n' "$@" > '{}'
+printf '1\n00:00:01,000 --> 00:00:02,000\nTranscribed audio.\n' > "$out"
+"#,
+            log.display()
+        );
+        fake_rustitles(dir, "fake-rustitles", &script)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn speech_to_text_transcribes_the_requested_track_with_vad() {
+        let dir = std::env::temp_dir().join(format!(
+            "mntk-rustitles-itest-{}-speech",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("args.log");
+        let tool = fake_speech_tool(&dir, &log);
+        // A dummy input file: the fake tool never reads it.
+        let input = dir.join("episode.mkv");
+        std::fs::write(&input, b"not really a matroska file").unwrap();
+
+        let text = speech_to_text(&input, 2, &tool).unwrap();
+        assert_eq!(text, "Transcribed audio.");
+
+        // The tool ran in speech mode on the requested track, windowed by
+        // VAD, writing SRT.
+        let args = std::fs::read_to_string(&log).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        assert!(args.contains(&"--speech"), "args: {args:?}");
+        assert!(args.contains(&"--vad"), "args: {args:?}");
+        let track = args
+            .iter()
+            .position(|arg| *arg == "-t")
+            .and_then(|index| args.get(index + 1))
+            .copied();
+        assert_eq!(track, Some("2"), "args: {args:?}");
+
+        // The temporary SRT is cleaned up: no mntk-speech-*.srt survives a
+        // successful conversion.
+        let leftovers: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                name.starts_with("mntk-speech-") && name.ends_with(".srt")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_failing_tool_surfaces_its_stderr() {
-        let dir =
-            std::env::temp_dir().join(format!("mntk-ocr-itest-{}-failure", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "mntk-rustitles-itest-{}-failure",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let tool = fake_rustitles(
             &dir,
@@ -234,5 +335,13 @@ printf '1\n00:00:01,000 --> 00:00:02,000\nFake OCR text.\n' > "$out"
         .unwrap_err();
         let message = err.to_string();
         assert!(message.contains("--rustitles"), "{message}");
+
+        let err = speech_to_text(
+            Path::new("movie.mkv"),
+            5,
+            Path::new("/nonexistent/rustitles"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--rustitles"), "{err:#}");
     }
 }

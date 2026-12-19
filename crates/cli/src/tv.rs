@@ -251,9 +251,11 @@ fn checked_episodes(
 /// Prefers an enabled, non-forced text track, then any enabled text
 /// track, then any text track (a forced-only track still beats nothing).
 /// Bitmap-only files are converted with `rustitles` — short-term OCR
-/// support: the picked bitmap track goes through [`crate::ocr`], and the
-/// tool's SRT output becomes the text. `rustitles` is the `--rustitles`
-/// path, or `rustitles` on the PATH.
+/// support: the picked bitmap track goes through [`crate::rustitles`],
+/// and the tool's SRT output becomes the text. Files with no subtitle
+/// track at all fall back to transcribing an audio track with
+/// rustitles' speech-to-text. `rustitles` is the `--rustitles` path, or
+/// `rustitles` on the PATH.
 fn extract_text(file: &Path, rustitles: &Path) -> Result<String> {
     let tracks = mntk_matroska::list_tracks(file)
         .with_context(|| format!("failed to read {}", file.display()))?;
@@ -272,9 +274,16 @@ fn extract_text(file: &Path, rustitles: &Path) -> Result<String> {
                 "mntk: {} has bitmap-only subtitles; converting with rustitles, this may take a while...",
                 file.display()
             );
-            return crate::ocr::bitmap_to_text(file, bitmap.number, rustitles);
+            return crate::rustitles::bitmap_to_text(file, bitmap.number, rustitles);
         }
-        bail!("no subtitle tracks found");
+        if let Some(audio) = pick_audio_track(&tracks) {
+            eprintln!(
+                "mntk: {} has no subtitles; transcribing its audio track with rustitles, this may take a while...",
+                file.display()
+            );
+            return crate::rustitles::speech_to_text(file, audio.number, rustitles);
+        }
+        bail!("no subtitle or audio tracks found");
     };
     let subtitles = mntk_matroska::extract_subtitle(file, track.number)
         .with_context(|| format!("failed to extract subtitle track {}", track.number))?;
@@ -297,6 +306,21 @@ fn pick_bitmap_track(tracks: &[mntk_matroska::TrackInfo]) -> Option<&mntk_matros
                 .find(|track| track.is_bitmap_subtitle() && track.enabled)
         })
         .or_else(|| tracks.iter().find(|track| track.is_bitmap_subtitle()))
+}
+
+/// The audio track to transcribe: the default-flagged enabled track first
+/// (what players pick), then any enabled track — an enabled track beats a
+/// disabled default — then any track (a disabled one still beats nothing).
+fn pick_audio_track(tracks: &[mntk_matroska::TrackInfo]) -> Option<&mntk_matroska::TrackInfo> {
+    tracks
+        .iter()
+        .find(|track| track.is_audio() && track.enabled && track.default_track)
+        .or_else(|| {
+            tracks
+                .iter()
+                .find(|track| track.is_audio() && track.enabled)
+        })
+        .or_else(|| tracks.iter().find(|track| track.is_audio()))
 }
 
 /// Identifies the series the files belong to.
@@ -666,6 +690,24 @@ mod tests {
         }
     }
 
+    fn track(
+        number: u64,
+        track_type: u64,
+        enabled: bool,
+        default_track: bool,
+    ) -> mntk_matroska::TrackInfo {
+        mntk_matroska::TrackInfo {
+            number,
+            track_type,
+            codec_id: "A_AAC".to_string(),
+            language: None,
+            name: None,
+            enabled,
+            default_track,
+            forced: false,
+        }
+    }
+
     fn tv_opts(search: Option<&str>, guess: bool) -> TvOpts {
         TvOpts {
             files: Vec::new(),
@@ -810,6 +852,34 @@ mod tests {
         // A file name that is nothing but markers guesses nothing.
         let files = [PathBuf::from("S01E02.mkv")];
         assert_eq!(series_seed(&opts, &files), tui::Seed::Empty);
+    }
+
+    #[test]
+    fn pick_audio_track_prefers_default_then_enabled_then_any() {
+        let audio = mntk_matroska::TrackInfo::TYPE_AUDIO;
+
+        // The default-flagged enabled track is what players pick...
+        let tracks = [track(1, audio, true, false), track(2, audio, true, true)];
+        assert_eq!(pick_audio_track(&tracks).unwrap().number, 2);
+
+        // ...an enabled track beats a disabled default...
+        let tracks = [track(1, audio, false, true), track(2, audio, true, false)];
+        assert_eq!(pick_audio_track(&tracks).unwrap().number, 2);
+
+        // ...and any audio track still beats nothing.
+        let tracks = [track(3, audio, false, false)];
+        assert_eq!(pick_audio_track(&tracks).unwrap().number, 3);
+    }
+
+    #[test]
+    fn pick_audio_track_ignores_non_audio_tracks() {
+        // Subtitles and video are not transcription material.
+        let tracks = [
+            track(1, mntk_matroska::TrackInfo::TYPE_SUBTITLE, true, true),
+            track(2, 1, true, true),
+        ];
+        assert!(pick_audio_track(&tracks).is_none());
+        assert!(pick_audio_track(&[]).is_none());
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! tools: list the tracks, pick a text one (`S_TEXT/UTF8`, `S_TEXT/ASS`,
 //! ...), and pull its cues out as plain text. Bitmap subtitles (PGS,
 //! VobSub) are listed but not decoded here — the CLI shells those out to
-//! rustitles for OCR. The file's
+//! rustitles for OCR — and so are audio tracks, which the CLI transcribes
+//! with rustitles when a file carries no subtitles at all. The file's
 //! own length is available too, as matching context.
 //!
 //! ```no_run
@@ -83,8 +84,16 @@ pub struct TrackInfo {
 }
 
 impl TrackInfo {
+    /// The RFC 9559 track type for audio.
+    pub const TYPE_AUDIO: u64 = 2;
+
     /// The RFC 9559 track type for subtitles.
     pub const TYPE_SUBTITLE: u64 = 17;
+
+    /// Whether this is an audio track.
+    pub fn is_audio(&self) -> bool {
+        self.track_type == Self::TYPE_AUDIO
+    }
 
     /// Whether this is a subtitle track.
     pub fn is_subtitle(&self) -> bool {
@@ -434,6 +443,12 @@ mod tests {
         assert_eq!(tracks[0].number, 1);
         assert_eq!(tracks[0].codec_id, "V_MPEG4/ISO/AVC");
         assert!(!tracks[0].is_subtitle());
+        assert!(!tracks[0].is_audio());
+
+        assert_eq!(tracks[1].number, 2);
+        assert!(tracks[1].is_audio());
+        assert!(!tracks[1].is_subtitle());
+        assert_eq!(tracks[1].language.as_deref(), Some("eng"));
 
         assert_eq!(tracks[2].number, 3);
         assert!(tracks[2].is_subtitle());
