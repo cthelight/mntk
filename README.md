@@ -204,6 +204,40 @@ mntk tv --summarize --summary-level detailed bb.s01e02.mkv > summaries.txt
 - Files that fail (no subtitle or audio track, LLM trouble) are reported on
   stderr and counted; the run ends with a `summarized/failed` tally.
 
+### Match-together mode
+
+Per-file matching can fail when two files plausibly fit the same episode, or
+when a summary is too thin to match in isolation. `--match-together` melds
+the two passes: every file is summarized first, then **one** prompt carries
+all the summaries plus the season's episode list, and the model assigns the
+episodes across the whole batch at once — every episode to the file that
+describes it best, no episode claimed twice, highest overall confidence.
+Files are renamed as in the normal flow, with the same guard rails.
+
+```sh
+# Summarize every file, then match the batch in one pass and rename:
+mntk tv --match-together ~/Downloads/episodes
+
+# With longer summaries for a harder season:
+mntk tv --match-together --summary-level detailed ~/Downloads/episodes
+```
+
+- The summarize pass prints each summary to stdout as it is written, like
+  `--summarize` mode. Files that fail there never reach the matching pass;
+  their errors are reported and counted like any other skip.
+- The matching pass sees the episode list (titles, plots, runtimes) and
+  every file's path, length, and summary. The prompt states the global
+  rules — no episode to two files, best overall assignment, multi-episode
+  files in order, recap text is not new content, lengths must add up — and
+  the reply is the same JSON contract, retried once on an unparseable
+  answer.
+- Matching finishes before the first rename: a failed match leaves every
+  file in place. Afterwards the usual guard rails apply — the confidence
+  floor, episodes the season lacks, and (belt and braces) an episode an
+  earlier file claimed.
+- Mutually exclusive with `--summarize`; the series, season, and metadata
+  key are needed just as in the normal flow.
+
 ### Usage
 
 ```
@@ -220,8 +254,9 @@ mntk tv [OPTIONS] <FILES>...
 | `--dry-run` | Print the rename plans without touching anything. |
 | `--force` | Overwrite an existing file at a destination. |
 | `--no-imdb-id` | Do not embed the `[imdbid-…]` tag in the file name. |
-| `--summarize` | Summarize mode: write a summary of each file's episode(s) from the subtitles instead of matching and renaming — no series, episode list, or metadata key involved. Summaries print to stdout; see *Summarize mode* above. |
-| `--summary-level <LEVEL>` | Brevity of the `--summarize` summaries: `terse`, `short` (default), `medium`, or `detailed`. Overrides `tv.summary_level`; requires `--summarize`. |
+| `--summarize` | Summarize mode: write a summary of each file's episode(s) from the subtitles instead of matching and renaming — no series, episode list, or metadata key involved. Summaries print to stdout; see *Summarize mode* above. Mutually exclusive with `--match-together`. |
+| `--match-together` | Summarize every file, then match all summaries against the season's episode list in a single LLM pass — the model assigns episodes across the whole batch, so no episode is claimed twice. Renames with the usual guard rails; see *Match-together mode* above. Mutually exclusive with `--summarize`. |
+| `--summary-level <LEVEL>` | Brevity of the summaries: `terse`, `short` (default), `medium`, or `detailed`. Overrides `tv.summary_level`; requires `--summarize` or `--match-together`. |
 | `--name-density <LEVEL>` | File-name density: `superdense` (default), `dense`, `standard`, `verbose`, or `superverbose`. Overrides `tv.name_density`; see the table below. |
 | `--llm-base-url <URL>` | OpenAI-compatible endpoint, e.g. `http://localhost:11434/v1`. Overrides `MNTK_LLM_BASE_URL` and `llm.base_url`. No default. |
 | `--llm-model <MODEL>` | Model name to request. Overrides `MNTK_LLM_MODEL` and `llm.model`. No default. |

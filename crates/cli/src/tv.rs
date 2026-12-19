@@ -20,6 +20,11 @@
 //! (`--summary-level` picks the brevity) for the reader to match to
 //! episode descriptions by hand. No series, episode list, or metadata
 //! source is involved.
+//!
+//! A `--match-together` mode melds the two: a summarize pass over every
+//! file, then a single LLM pass that assigns the season's episodes across
+//! all the summaries at once — every episode to the file that describes
+//! it best, no episode claimed twice.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -29,8 +34,8 @@ use mntk_core::config::{self, Config, LLM_BASE_URL_ENV, LLM_MODEL_ENV};
 use mntk_core::naming::{NameDensity, plan_episode_rename};
 use mntk_core::source::{EpisodeInfo, SeriesSearchResult, SeriesSource};
 use mntk_matcher_llm::{
-    DEFAULT_SUBTITLE_CHAR_CAP, LlmMatcher, MatchRequest, MatchResult, SummaryLevel,
-    truncate_subtitle,
+    DEFAULT_SUBTITLE_CHAR_CAP, FileSummary, GlobalMatchRequest, LlmMatcher, MatchRequest,
+    MatchResult, SummaryLevel, truncate_subtitle,
 };
 
 use crate::cli::{GlobalOpts, Source, TvOpts};
@@ -84,6 +89,24 @@ pub fn run(opts: TvOpts, global: GlobalOpts) -> Result<()> {
     // Best-effort: the search hit may already carry the IMDB id (OMDB);
     // otherwise the source resolves it with one extra request (TMDB).
     let imdb_id = series.imdb_id.clone().or_else(|| source.imdb_id(&series));
+
+    // One-pass matching: summarize every file, then assign the season's
+    // episodes across all summaries in a single LLM pass.
+    if opts.match_together {
+        return run_match_together(
+            &files,
+            &series,
+            season,
+            &episodes,
+            imdb_id.as_deref(),
+            embed_imdb_id,
+            density,
+            &matcher,
+            &opts,
+            &config,
+            &base,
+        );
+    }
 
     let mut claimed: HashSet<u32> = HashSet::new();
     let mut done = 0;
@@ -218,11 +241,45 @@ fn process_file(
         Err(reason) => return skip(file, &reason),
     };
 
-    let plan = plan_episode_rename(
+    rename_matched(
         file,
         series,
         season,
         &matched,
+        imdb_id,
+        embed_imdb_id,
+        density,
+        opts,
+        base,
+        claimed,
+    )
+}
+
+/// Plans the rename for one matched file, checks the destination, and
+/// moves (or dry-run plans) the file into the TV layout, recording the
+/// matched episode numbers in `claimed`.
+///
+/// Returns `Ok(true)` when the file was renamed — or would be, in a dry
+/// run — and `Ok(false)` when it was skipped because the destination
+/// already exists.
+#[allow(clippy::too_many_arguments)]
+fn rename_matched(
+    file: &Path,
+    series: &SeriesSearchResult,
+    season: u32,
+    matched: &[EpisodeInfo],
+    imdb_id: Option<&str>,
+    embed_imdb_id: bool,
+    density: NameDensity,
+    opts: &TvOpts,
+    base: &Path,
+    claimed: &mut HashSet<u32>,
+) -> Result<bool> {
+    let plan = plan_episode_rename(
+        file,
+        series,
+        season,
+        matched,
         imdb_id,
         embed_imdb_id,
         density,
@@ -251,8 +308,137 @@ fn process_file(
         println!("  to:   {}", target.display());
     }
 
-    claimed.extend(match_result.episodes.iter().copied());
+    claimed.extend(matched.iter().map(|episode| episode.number));
     Ok(true)
+}
+
+/// Summarizes every file, then matches all summaries against the season's
+/// episode list in a single LLM pass, and renames what the model
+/// identifies.
+///
+/// The global pass is what sets this mode apart from the per-file flow:
+/// the model sees every summary and the whole episode list at once, so it
+/// can assign each episode to the file that describes it best — no
+/// episode claimed twice, no locally-good-but-globally-wrong guess.
+/// Matching finishes before the first rename, so a failed match leaves
+/// every file in place.
+#[allow(clippy::too_many_arguments)]
+fn run_match_together(
+    files: &[PathBuf],
+    series: &SeriesSearchResult,
+    season: u32,
+    episodes: &[EpisodeInfo],
+    imdb_id: Option<&str>,
+    embed_imdb_id: bool,
+    density: NameDensity,
+    matcher: &LlmMatcher,
+    opts: &TvOpts,
+    config: &Config,
+    base: &Path,
+) -> Result<()> {
+    let level = summary_level(opts, config)?;
+    let subtitle_chars = subtitle_chars(opts, config);
+    let tool = rustitles_tool(opts);
+
+    // Pass 1: one summary per file, printed like --summarize mode's.
+    // Files that fail here never reach the matching pass; their errors
+    // are reported like any other skip.
+    let mut summarized: Vec<(PathBuf, String)> = Vec::new();
+    let mut failed = 0;
+    for file in files {
+        match summarize_file(file, matcher, level, subtitle_chars, &tool) {
+            Ok(summary) => {
+                println!("== {} ==", file.display());
+                println!("{summary}");
+                println!();
+                summarized.push((file.clone(), summary));
+            }
+            Err(error) => {
+                eprintln!("mntk: {}: {error:#}", file.display());
+                failed += 1;
+            }
+        }
+    }
+    if summarized.is_empty() {
+        bail!("no file could be summarized");
+    }
+
+    // Pass 2: one matching pass over all summaries — a file's number in
+    // the prompt is its position in the list, plus one.
+    let paths: Vec<String> = summarized
+        .iter()
+        .map(|(file, _)| file.display().to_string())
+        .collect();
+    let summaries: Vec<FileSummary<'_>> = summarized
+        .iter()
+        .zip(&paths)
+        .map(|((file, summary), path)| FileSummary {
+            path: path.as_str(),
+            duration: mntk_matroska::duration(file).ok().flatten(),
+            summary: summary.as_str(),
+        })
+        .collect();
+    let request = GlobalMatchRequest {
+        show: &series.title,
+        year: series.year,
+        season,
+        episodes,
+        files: &summaries,
+    };
+    let matches = matcher
+        .match_together(&request)
+        .with_context(|| "matching the summaries to episodes failed")?;
+
+    // Pass 3: guard rails and renames, in the order the files came in.
+    let mut claimed: HashSet<u32> = HashSet::new();
+    let mut done = 0;
+    let mut skipped = failed;
+    for (index, (file, _)) in summarized.iter().enumerate() {
+        let Some(entry) = matches.iter().find(|entry| entry.file == index + 1) else {
+            skipped += 1;
+            skip(file, "the LLM returned no match for this file")?;
+            continue;
+        };
+        let match_result = MatchResult {
+            episodes: entry.episodes.clone(),
+            confidence: entry.confidence,
+            reason: entry.reason.clone(),
+        };
+        let matched = match checked_episodes(&match_result, episodes, season, &claimed) {
+            Ok(matched) => matched,
+            Err(reason) => {
+                skipped += 1;
+                skip(file, &reason)?;
+                continue;
+            }
+        };
+        match rename_matched(
+            file,
+            series,
+            season,
+            &matched,
+            imdb_id,
+            embed_imdb_id,
+            density,
+            opts,
+            base,
+            &mut claimed,
+        ) {
+            Ok(true) => done += 1,
+            Ok(false) => skipped += 1,
+            Err(error) => {
+                eprintln!("mntk: {}: {error:#}", file.display());
+                skipped += 1;
+            }
+        }
+    }
+
+    if opts.dry_run {
+        println!("dry run: {done} file(s) would be renamed, {skipped} skipped");
+    } else {
+        println!("done: {done} renamed, {skipped} skipped");
+    }
+    Ok(())
 }
 
 /// Reports a skip and returns the `false` outcome.
@@ -839,6 +1025,7 @@ mod tests {
             force: false,
             no_imdb_id: false,
             summarize: false,
+            match_together: false,
             summary_level: None,
             llm_base_url: None,
             llm_model: None,

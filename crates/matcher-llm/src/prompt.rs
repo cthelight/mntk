@@ -49,31 +49,7 @@ pub fn build_prompt(request: &MatchRequest<'_>) -> String {
         request.show, request.season
     );
 
-    prompt.push_str("The episodes of this season are:\n");
-    for episode in request.episodes {
-        let title = episode
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|title| !title.is_empty())
-            .unwrap_or("(untitled)");
-        prompt.push_str(&format!(
-            "- E{number}: \"{title}\"",
-            number = episode.number
-        ));
-        if let Some(minutes) = episode.runtime_minutes {
-            prompt.push_str(&format!(" ({minutes} min)"));
-        }
-        if let Some(plot) = episode
-            .plot
-            .as_deref()
-            .map(str::trim)
-            .filter(|plot| !plot.is_empty())
-        {
-            prompt.push_str(&format!(" — {plot}"));
-        }
-        prompt.push('\n');
-    }
+    push_episode_list(&mut prompt, request.episodes);
 
     prompt.push_str(
         "\nIdentify which episode number or numbers the subtitle text belongs to. \
@@ -98,6 +74,135 @@ Begin subtitle text.\n",
     );
     prompt.push_str(request.subtitles);
     prompt.push_str("\nEnd subtitle text.");
+    prompt
+}
+
+/// Appends the season's episode list, one line per episode, as both the
+/// per-file and the global prompt show it.
+fn push_episode_list(prompt: &mut String, episodes: &[EpisodeInfo]) {
+    prompt.push_str("The episodes of this season are:\n");
+    for episode in episodes {
+        let title = episode
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or("(untitled)");
+        prompt.push_str(&format!(
+            "- E{number}: \"{title}\"",
+            number = episode.number
+        ));
+        if let Some(minutes) = episode.runtime_minutes {
+            prompt.push_str(&format!(" ({minutes} min)"));
+        }
+        if let Some(plot) = episode
+            .plot
+            .as_deref()
+            .map(str::trim)
+            .filter(|plot| !plot.is_empty())
+        {
+            prompt.push_str(&format!(" — {plot}"));
+        }
+        prompt.push('\n');
+    }
+}
+
+/// One file's summary, as the global matcher sees it.
+#[derive(Debug, Clone)]
+pub struct FileSummary<'a> {
+    /// The file's path, as shown to the model.
+    pub path: &'a str,
+    /// The file's length, when known.
+    ///
+    /// Matching context, as in [`MatchRequest`]: together with the
+    /// episode runtimes it lets the model tell that a short file cannot
+    /// hold two long episodes.
+    pub duration: Option<std::time::Duration>,
+    /// The LLM-written summary of the file's episode(s).
+    pub summary: &'a str,
+}
+
+/// What the global matcher needs to know about the batch of files.
+#[derive(Debug, Clone)]
+pub struct GlobalMatchRequest<'a> {
+    /// The series title, e.g. `"Breaking Bad"`.
+    pub show: &'a str,
+    /// The first-air year, when known.
+    pub year: Option<u16>,
+    /// The season the files belong to.
+    pub season: u32,
+    /// The episodes of that season, in episode-number order.
+    pub episodes: &'a [EpisodeInfo],
+    /// The summarized files, in the order the files were handed over.
+    ///
+    /// A file's number in the prompt — and in the reply — is its
+    /// position in this list, plus one.
+    pub files: &'a [FileSummary<'a>],
+}
+
+/// Builds the global matcher prompt: the season's episode list, every
+/// file's summary, and the assignment contract.
+///
+/// The model sees all files at once, so it can assign each episode to the
+/// file that describes it best — the per-file prompt matches one file
+/// against the list in isolation and cannot weigh the batch.
+pub fn build_global_prompt(request: &GlobalMatchRequest<'_>) -> String {
+    let year = request
+        .year
+        .map(|year| format!(" ({year})"))
+        .unwrap_or_default();
+
+    let mut prompt = format!(
+        "The {} summaries below were each written from the subtitle text of \
+one video file of the series \"{}\"{year}, season {}. Each file may contain \
+more than one episode.\n\n",
+        request.files.len(),
+        request.show,
+        request.season
+    );
+
+    push_episode_list(&mut prompt, request.episodes);
+
+    prompt.push_str("\nThe summarized files are:\n");
+    for (index, file) in request.files.iter().enumerate() {
+        let length = file
+            .duration
+            .map(|duration| format!(", {}", describe_length(duration)))
+            .unwrap_or_default();
+        prompt.push_str(&format!(
+            "File {} ({}{length}):\n{}\n\n",
+            index + 1,
+            file.path,
+            file.summary
+        ));
+    }
+
+    prompt.push_str(
+        "Match each file to the episode or episodes its summary describes. \
+Reply with ONLY one JSON object in this exact shape:\n\
+{\"matches\": [{\"file\": 1, \"episodes\": [2], \"confidence\": 0.9, \"reason\": \"one short sentence\"}]}\n\n\
+- One entry per file: \"file\" is the file's number above, and every file \
+gets exactly one entry.\n\
+- \"episodes\": the episode numbers from the list that the file's summary \
+describes, in the order they appear in the file; an empty list when the \
+summary does not identify them.\n\
+- \"confidence\": 0.0 to 1.0, how sure you are about that file.\n\
+- \"reason\": one short sentence.\n\n\
+Matching rules:\n\
+- Never assign the same episode number to two files: every episode belongs \
+to at most one file.\n\
+- When two files could fit the same episode, assign it to the file whose \
+summary fits it best, and resolve the other file with its best alternative \
+— choose the assignment with the highest overall confidence.\n\
+- A file may hold more than one episode; list them in the order they \
+appear in the file.\n\
+- A summary may open with a recap of an episode already covered by another \
+file; recap text is not new content — list only episodes whose new content \
+the file holds.\n\
+- The file's length has to cover the episodes you list, plus any recap; \
+when the lengths do not add up, prefer the episodes that fit.\n\n\
+Decide from the summaries and reply with the JSON object at once.\n",
+    );
     prompt
 }
 
@@ -411,6 +516,110 @@ mod tests {
         );
         assert!("ultra".parse::<SummaryLevel>().is_err());
         assert!("".parse::<SummaryLevel>().is_err());
+    }
+
+    fn global_request<'a>(
+        files: &'a [FileSummary<'a>],
+        episodes: &'a [EpisodeInfo],
+    ) -> GlobalMatchRequest<'a> {
+        GlobalMatchRequest {
+            show: "Breaking Bad",
+            year: Some(2008),
+            season: 1,
+            episodes,
+            files,
+        }
+    }
+
+    #[test]
+    fn global_prompt_lists_the_episodes_and_every_file() {
+        let files = [
+            FileSummary {
+                path: "episodes/bb.s01e01.mkv",
+                duration: Some(std::time::Duration::from_secs(57 * 60)),
+                summary: "A chemistry teacher starts cooking meth.",
+            },
+            FileSummary {
+                path: "episodes/bb.s01e02.mkv",
+                duration: None,
+                summary: "The two clean up a mess in an RV.",
+            },
+        ];
+        let episodes = [
+            episode(
+                1,
+                Some("Pilot"),
+                Some("A chemistry teacher cooks meth."),
+                Some(57),
+            ),
+            episode(2, None, None, None),
+        ];
+        let prompt = build_global_prompt(&global_request(&files, &episodes));
+
+        // Series context and the number of summaries...
+        assert!(
+            prompt.contains("\"Breaking Bad\" (2008), season 1"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("2 summaries"), "{prompt}");
+        // ...the episode list, rendered as in the per-file prompt...
+        assert!(
+            prompt.contains("- E1: \"Pilot\" (57 min) — A chemistry teacher cooks meth."),
+            "{prompt}"
+        );
+        assert!(prompt.contains("- E2: \"(untitled)\""), "{prompt}");
+        // ...and every file, numbered, with path, duration, and summary.
+        assert!(
+            prompt.contains("File 1 (episodes/bb.s01e01.mkv, about 57 minutes):"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("A chemistry teacher starts cooking meth."),
+            "{prompt}"
+        );
+        // A file without a known duration simply lacks the length.
+        assert!(
+            prompt.contains("File 2 (episodes/bb.s01e02.mkv):"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("The two clean up a mess in an RV."),
+            "{prompt}"
+        );
+        // The reply contract is stated.
+        assert!(
+            prompt.contains("{\"matches\": [{\"file\": 1, \"episodes\": [2]"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn global_prompt_states_the_assignment_rules() {
+        let files = [FileSummary {
+            path: "a.mkv",
+            duration: None,
+            summary: "s",
+        }];
+        let prompt = build_global_prompt(&global_request(&files, &[]));
+
+        // The global constraints that set this mode apart from the
+        // per-file matching...
+        assert!(
+            prompt.contains("Never assign the same episode number to two files"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("highest overall confidence"), "{prompt}");
+        assert!(
+            prompt.contains("every file gets exactly one entry"),
+            "{prompt}"
+        );
+        // ...and the multi-episode cautions carried over from the
+        // per-file prompt.
+        assert!(prompt.contains("recap text is not new content"), "{prompt}");
+        assert!(
+            prompt.contains("when the lengths do not add up"),
+            "{prompt}"
+        );
     }
 
     #[test]

@@ -3,8 +3,12 @@
 
 use mntk_core::transport::{Transport, TransportError, UreqTransport};
 use serde::Deserialize;
+use std::collections::HashSet;
 
-use crate::prompt::{MatchRequest, SummaryLevel, build_prompt, build_summary_prompt};
+use crate::prompt::{
+    GlobalMatchRequest, MatchRequest, SummaryLevel, build_global_prompt, build_prompt,
+    build_summary_prompt,
+};
 
 /// The system message that sets the model's role.
 const SYSTEM_PROMPT: &str = "You identify TV episodes from subtitle text. You reply with a single JSON object and nothing else: no reasoning, no analysis, no preamble.";
@@ -12,10 +16,30 @@ const SYSTEM_PROMPT: &str = "You identify TV episodes from subtitle text. You re
 /// The system message for the summarizer's role: prose out, never JSON.
 const SUMMARY_SYSTEM_PROMPT: &str = "You summarize TV episodes from subtitle text. You reply with the summary itself and nothing else: no preamble, no episode numbers, no JSON.";
 
+/// The system message for the global matcher: the batch's assignment
+/// comes back as one JSON object.
+const GLOBAL_SYSTEM_PROMPT: &str = "You match summarized TV episodes to their season's episode list. You reply with a single JSON object and nothing else: no reasoning, no analysis, no preamble.";
+
 /// One episode identification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchResult {
     /// The episode numbers the file contains, in the order they appear in
+    /// the file (deduplicated).
+    pub episodes: Vec<u32>,
+    /// The model's confidence, clamped to 0.0–1.0. A missing confidence
+    /// counts as no confidence at all.
+    pub confidence: f64,
+    /// The model's one-sentence explanation.
+    pub reason: String,
+}
+
+/// One file's identification in a global, all-files-at-once match.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileMatch {
+    /// The file's number in the prompt — its position in the request's
+    /// file list, plus one.
+    pub file: usize,
+    /// The episode numbers the file holds, in the order they appear in
     /// the file (deduplicated).
     pub episodes: Vec<u32>,
     /// The model's confidence, clamped to 0.0–1.0. A missing confidence
@@ -134,6 +158,40 @@ impl LlmMatcher {
         parse_match_content(&content)
     }
 
+    /// Identifies the episode(s) of every summarized file in one pass.
+    ///
+    /// The model sees all summaries and the whole episode list at once,
+    /// so the assignment is globally consistent: no episode claimed by
+    /// two files, each episode to the file that describes it best.
+    ///
+    /// A reply that cannot be parsed is retried once with a sterner
+    /// instruction, as in [`LlmMatcher::match_subtitles`]. Entries whose
+    /// file number is out of range or repeated are dropped leniently —
+    /// the affected files simply go unmatched — while a malformed reply
+    /// fails the parse and triggers the retry.
+    pub fn match_together(
+        &self,
+        request: &GlobalMatchRequest<'_>,
+    ) -> Result<Vec<FileMatch>, MatchError> {
+        let prompt = build_global_prompt(request);
+        match self.attempt_global(&prompt) {
+            Err(MatchError::Parse(_)) => {
+                let sterner = format!(
+                    "{prompt}\n\nIMPORTANT: your entire reply must be the JSON object itself — no prose, no markdown fences, with exactly one entry per file."
+                );
+                self.attempt_global(&sterner)
+            }
+            result => result,
+        }
+    }
+
+    /// One global matching attempt: one request/response round trip, then
+    /// the JSON parse.
+    fn attempt_global(&self, prompt: &str) -> Result<Vec<FileMatch>, MatchError> {
+        let content = self.chat(GLOBAL_SYSTEM_PROMPT, prompt)?;
+        parse_global_content(&content)
+    }
+
     /// One request/response round trip: sends `prompt` under the `system`
     /// role and returns the raw content of the first choice.
     fn chat(&self, system: &str, prompt: &str) -> Result<String, MatchError> {
@@ -176,12 +234,21 @@ impl LlmMatcher {
     ///
     /// Unlike matching, there is no reply contract to enforce: the model
     /// answers with prose, so the reply is returned trimmed and never
-    /// retried. Used by `mntk tv --summarize`, whose reader matches the
-    /// summary to episode descriptions by hand.
+    /// retried. An empty reply is a parse error — a summary is the whole
+    /// product, and a file without one cannot be matched. Used by
+    /// `mntk tv --summarize`, whose reader matches the summary to episode
+    /// descriptions by hand, and by the summarize pass of
+    /// [`LlmMatcher::match_together`].
     pub fn summarize(&self, subtitles: &str, level: SummaryLevel) -> Result<String, MatchError> {
         let prompt = build_summary_prompt(subtitles, level);
-        self.chat(SUMMARY_SYSTEM_PROMPT, &prompt)
-            .map(|content| content.trim().to_string())
+        let content = self.chat(SUMMARY_SYSTEM_PROMPT, &prompt)?;
+        let summary = content.trim();
+        if summary.is_empty() {
+            return Err(MatchError::Parse(
+                "the model returned an empty summary".to_string(),
+            ));
+        }
+        Ok(summary.to_string())
     }
 }
 
@@ -263,6 +330,60 @@ fn parse_match_content(content: &str) -> Result<MatchResult, MatchError> {
     })
 }
 
+/// The JSON shape the global prompt asks the model for.
+#[derive(Debug, Deserialize)]
+struct GlobalMatchJson {
+    matches: Vec<GlobalMatchEntry>,
+}
+
+/// One entry of the global match: a file number and its identification.
+#[derive(Debug, Deserialize)]
+struct GlobalMatchEntry {
+    file: usize,
+    #[serde(default)]
+    episodes: Vec<u32>,
+    #[serde(default)]
+    confidence: Option<f64>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Parses the model's global reply into one [`FileMatch`] per file.
+///
+/// Markdown fences and surrounding prose are tolerated, as in
+/// [`parse_match_content`]. Entries are deduplicated by file number (the
+/// first wins) and file number 0 is dropped — the prompt numbers files
+/// from 1. Numbers beyond the batch are kept here: the caller only ever
+/// looks up the files it sent, so extras go unused.
+fn parse_global_content(content: &str) -> Result<Vec<FileMatch>, MatchError> {
+    let candidate = extract_json_object(content)
+        .ok_or_else(|| MatchError::Parse("reply contained no JSON object".to_string()))?;
+    let parsed: GlobalMatchJson = serde_json::from_str(candidate)
+        .map_err(|error| MatchError::Parse(format!("global match JSON: {error}")))?;
+
+    let mut matches: Vec<FileMatch> = Vec::new();
+    let mut seen_files = HashSet::new();
+    for entry in parsed.matches {
+        if entry.file == 0 || !seen_files.insert(entry.file) {
+            continue;
+        }
+        // Deduplicate while keeping the file order the model reported.
+        let mut episodes: Vec<u32> = Vec::new();
+        for episode in entry.episodes {
+            if !episodes.contains(&episode) {
+                episodes.push(episode);
+            }
+        }
+        matches.push(FileMatch {
+            file: entry.file,
+            episodes,
+            confidence: entry.confidence.unwrap_or(0.0).clamp(0.0, 1.0),
+            reason: entry.reason.unwrap_or_default(),
+        });
+    }
+    Ok(matches)
+}
+
 /// The first `{...}` span of `content`, if there is one.
 fn extract_json_object(content: &str) -> Option<&str> {
     let start = content.find('{')?;
@@ -273,6 +394,7 @@ fn extract_json_object(content: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prompt::FileSummary;
     use mntk_core::source::EpisodeInfo;
     use mntk_core::transport::TransportResponse;
     use std::cell::RefCell;
@@ -767,5 +889,264 @@ mod tests {
         let matcher = matcher(MockTransport::with_replies(&[r#"{"choices": []}"#]));
         let err = matcher.summarize("text", SummaryLevel::Short).unwrap_err();
         assert!(matches!(err, MatchError::Parse(_)), "{err:?}");
+    }
+
+    #[test]
+    fn summarize_rejects_an_empty_reply() {
+        // A summary is the whole product: whitespace-only counts as no
+        // summary at all, and the file cannot be matched afterwards.
+        let matcher = matcher(MockTransport::with_replies(&[reply("  \n  ")]));
+        let err = matcher.summarize("text", SummaryLevel::Short).unwrap_err();
+        assert!(matches!(err, MatchError::Parse(_)), "{err:?}");
+    }
+
+    fn global_request<'a>(
+        files: &'a [FileSummary<'a>],
+        episodes: &'a [EpisodeInfo],
+    ) -> GlobalMatchRequest<'a> {
+        GlobalMatchRequest {
+            show: "Breaking Bad",
+            year: Some(2008),
+            season: 1,
+            episodes,
+            files,
+        }
+    }
+
+    #[test]
+    fn match_together_sends_a_chat_request() {
+        let mock = MockTransport::with_replies(&[reply(
+            r#"{"matches": [{"file": 1, "episodes": [1], "confidence": 0.9, "reason": "pilot"}]}"#,
+        )]);
+        let matcher = matcher(mock.clone());
+        let episodes = episodes();
+        let files = [FileSummary {
+            path: "bb.s01e01.mkv",
+            duration: None,
+            summary: "A chemistry teacher starts cooking meth.",
+        }];
+        let result = matcher
+            .match_together(&global_request(&files, &episodes))
+            .unwrap();
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].file, 1);
+        assert_eq!(result[0].episodes, vec![1]);
+        assert_eq!(
+            mock.last_url().as_deref(),
+            Some("http://localhost:11434/v1/chat/completions")
+        );
+
+        let body: serde_json::Value =
+            serde_json::from_str(&mock.last_body().expect("a body was sent")).unwrap();
+        assert_eq!(body["model"], "llama3");
+        assert_eq!(body["temperature"], 0);
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("JSON object"), "{system}");
+        let prompt = body["messages"][1]["content"].as_str().unwrap();
+        // The whole batch rides in one prompt: summaries and episode list.
+        assert!(
+            prompt.contains("A chemistry teacher starts cooking meth."),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("\"Breaking Bad\" (2008), season 1"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("- E1: \"Pilot\""), "{prompt}");
+    }
+
+    #[test]
+    fn match_together_parses_entries_and_defaults() {
+        // Prose around the JSON, repeated episodes, and entries missing
+        // optional fields: all tolerated.
+        let mock = MockTransport::with_replies(&[reply(&format!(
+            "Sure!\n{}\nHope that helps!",
+            r#"{"matches": [{"file": 2, "episodes": [3, 3]}, {"file": 1}]}"#
+        ))]);
+        let matcher = matcher(mock.clone());
+        let episodes = episodes();
+        let files = [
+            FileSummary {
+                path: "a.mkv",
+                duration: None,
+                summary: "s1",
+            },
+            FileSummary {
+                path: "b.mkv",
+                duration: None,
+                summary: "s2",
+            },
+        ];
+        let result = matcher
+            .match_together(&global_request(&files, &episodes))
+            .unwrap();
+
+        assert_eq!(result.len(), 2);
+        let second = result.iter().find(|m| m.file == 2).expect("file 2");
+        assert_eq!(second.episodes, vec![3], "repeated episodes deduplicate");
+        let first = result.iter().find(|m| m.file == 1).expect("file 1");
+        assert!(first.episodes.is_empty());
+        assert_eq!(first.confidence, 0.0, "missing confidence is zero");
+        assert_eq!(first.reason, "", "missing reason is empty");
+    }
+
+    #[test]
+    fn match_together_drops_zero_and_repeated_file_numbers() {
+        let mock = MockTransport::with_replies(&[reply(
+            r#"{"matches": [
+                {"file": 0, "episodes": [1]},
+                {"file": 1, "episodes": [1], "confidence": 0.9},
+                {"file": 1, "episodes": [2], "confidence": 0.1}
+            ]}"#,
+        )]);
+        let matcher = matcher(mock.clone());
+        let episodes = episodes();
+        let files = [FileSummary {
+            path: "a.mkv",
+            duration: None,
+            summary: "s",
+        }];
+        let result = matcher
+            .match_together(&global_request(&files, &episodes))
+            .unwrap();
+
+        // File 0 is not a file, and the second entry for file 1 loses.
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].file, 1);
+        assert_eq!(result[0].episodes, vec![1]);
+        assert!((result[0].confidence - 0.9).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn match_together_clamps_confidence() {
+        let mock = MockTransport::with_replies(&[reply(
+            r#"{"matches": [
+                {"file": 1, "episodes": [1], "confidence": 95},
+                {"file": 2, "episodes": [2], "confidence": -0.2}
+            ]}"#,
+        )]);
+        let matcher = matcher(mock.clone());
+        let episodes = episodes();
+        let files = [
+            FileSummary {
+                path: "a.mkv",
+                duration: None,
+                summary: "s1",
+            },
+            FileSummary {
+                path: "b.mkv",
+                duration: None,
+                summary: "s2",
+            },
+        ];
+        let result = matcher
+            .match_together(&global_request(&files, &episodes))
+            .unwrap();
+
+        assert_eq!(result.iter().find(|m| m.file == 1).unwrap().confidence, 1.0);
+        assert_eq!(result.iter().find(|m| m.file == 2).unwrap().confidence, 0.0);
+    }
+
+    #[test]
+    fn match_together_retries_a_prose_reply_once() {
+        let mock = MockTransport::with_replies(&[
+            reply("I think file 1 is the pilot, but no JSON I'm afraid."),
+            reply(
+                r#"{"matches": [{"file": 1, "episodes": [1], "confidence": 0.8, "reason": "r"}]}"#,
+            ),
+        ]);
+        let matcher = matcher(mock.clone());
+        let episodes = episodes();
+        let files = [FileSummary {
+            path: "a.mkv",
+            duration: None,
+            summary: "s",
+        }];
+        let result = matcher
+            .match_together(&global_request(&files, &episodes))
+            .unwrap();
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(mock.requests(), 2, "exactly one retry");
+        // The retry carries the sterner instruction.
+        assert!(mock.last_body().unwrap().contains("IMPORTANT"));
+    }
+
+    #[test]
+    fn match_together_parse_failure_after_retry_is_an_error() {
+        let mock =
+            MockTransport::with_replies(&[reply("no JSON here"), reply("still no JSON {here")]);
+        let matcher = matcher(mock.clone());
+        let episodes = episodes();
+        let files = [FileSummary {
+            path: "a.mkv",
+            duration: None,
+            summary: "s",
+        }];
+        let err = matcher
+            .match_together(&global_request(&files, &episodes))
+            .unwrap_err();
+
+        assert!(matches!(err, MatchError::Parse(_)), "{err:?}");
+        assert_eq!(mock.requests(), 2);
+    }
+
+    #[test]
+    fn match_together_malformed_json_is_retried() {
+        // Valid envelope, but the match JSON lacks the matches field.
+        let mock = MockTransport::with_replies(&[
+            reply(r#"{"confidence": 0.9}"#),
+            reply(r#"{"matches": [{"file": 1, "episodes": [1]}]}"#),
+        ]);
+        let matcher = matcher(mock.clone());
+        let episodes = episodes();
+        let files = [FileSummary {
+            path: "a.mkv",
+            duration: None,
+            summary: "s",
+        }];
+        let result = matcher
+            .match_together(&global_request(&files, &episodes))
+            .unwrap();
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(mock.requests(), 2);
+    }
+
+    #[test]
+    fn match_together_http_errors_are_not_retried() {
+        let mock = MockTransport::with_status(429);
+        let matcher = matcher(mock.clone());
+        let episodes = episodes();
+        let files = [FileSummary {
+            path: "a.mkv",
+            duration: None,
+            summary: "s",
+        }];
+        let err = matcher
+            .match_together(&global_request(&files, &episodes))
+            .unwrap_err();
+
+        assert!(matches!(err, MatchError::Http(429)), "{err:?}");
+        assert_eq!(mock.requests(), 1);
+    }
+
+    #[test]
+    fn match_together_transport_failures_are_errors() {
+        let matcher = matcher(MockTransport::failing("connection refused"));
+        let episodes = episodes();
+        let files = [FileSummary {
+            path: "a.mkv",
+            duration: None,
+            summary: "s",
+        }];
+        let err = matcher
+            .match_together(&global_request(&files, &episodes))
+            .unwrap_err();
+        match err {
+            MatchError::Transport(detail) => assert_eq!(detail, "connection refused"),
+            other => panic!("expected Transport, got {other:?}"),
+        }
     }
 }

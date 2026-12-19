@@ -13,7 +13,9 @@
 //! [`LlmMatcher::summarize`] asks for a short summary of the subtitle
 //! text instead of an episode identification, at a chosen
 //! [`SummaryLevel`], for the reader to match to episode descriptions by
-//! hand.
+//! hand. And [`LlmMatcher::match_together`] matches a batch of those
+//! summaries against the episode list in a single pass, assigning every
+//! episode to the file that describes it best.
 //!
 //! ```no_run
 //! use mntk_core::source::EpisodeInfo;
@@ -37,8 +39,8 @@
 mod matcher;
 mod prompt;
 
-pub use matcher::{LlmMatcher, MatchError, MatchResult};
+pub use matcher::{FileMatch, LlmMatcher, MatchError, MatchResult};
 pub use prompt::{
-    DEFAULT_SUBTITLE_CHAR_CAP, MatchRequest, SummaryLevel, build_prompt, build_summary_prompt,
-    truncate_subtitle,
+    DEFAULT_SUBTITLE_CHAR_CAP, FileSummary, GlobalMatchRequest, MatchRequest, SummaryLevel,
+    build_global_prompt, build_prompt, build_summary_prompt, truncate_subtitle,
 };

@@ -190,6 +190,7 @@ impl From<SummaryLevel> for mntk_matcher_llm::SummaryLevel {
 /// series' episode list by a local LLM, and the file is renamed into
 /// `<Show (Year)>/Season NN/<Show (Year)> - S01E02 - <Title>.<ext>`.
 #[derive(Debug, Args)]
+#[command(group = clap::ArgGroup::new("summary_mode").args(["summarize", "match_together"]))]
 pub struct TvOpts {
     /// MKV files, or directories to scan recursively for them.
     #[arg(required = true)]
@@ -248,15 +249,29 @@ pub struct TvOpts {
     /// file's subtitle text goes to the LLM, which writes a summary (see
     /// `--summary-level`) for the reader to match to episode descriptions
     /// by hand. Summaries print to stdout, one block per file.
+    /// Mutually exclusive with `--match-together`.
     #[arg(long)]
     pub summarize: bool,
 
-    /// Brevity of the `--summarize` summaries: `terse`, `short`
-    /// (default), `medium`, or `detailed`.
+    /// Summarize every file, then match all summaries against the season's
+    /// episode list in a single LLM pass.
+    ///
+    /// The summarize pass runs first (at `--summary-level` brevity,
+    /// printed to stdout like `--summarize`), then one prompt carries
+    /// every summary plus the episode list, and the model assigns the
+    /// episodes across all files at once: every episode to the file that
+    /// describes it best, no episode claimed twice, highest overall
+    /// confidence. Files are renamed as in the normal flow, with the same
+    /// guard rails. Mutually exclusive with `--summarize`.
+    #[arg(long)]
+    pub match_together: bool,
+
+    /// Brevity of the summaries: `terse`, `short` (default), `medium`, or
+    /// `detailed`.
     ///
     /// Overrides the config file's `tv.summary_level`. Requires
-    /// `--summarize`.
-    #[arg(long, value_enum, requires = "summarize")]
+    /// `--summarize` or `--match-together`.
+    #[arg(long, value_enum, requires = "summary_mode")]
     pub summary_level: Option<SummaryLevel>,
 
     /// File-name density for the renamed episodes.
@@ -484,6 +499,7 @@ mod tests {
         assert!(!opts.force);
         assert!(!opts.no_imdb_id);
         assert!(!opts.summarize);
+        assert!(!opts.match_together);
         assert!(opts.summary_level.is_none());
         assert!(opts.llm_base_url.is_none());
         assert!(opts.llm_model.is_none());
@@ -622,6 +638,7 @@ mod tests {
         // The bare flag turns the mode on at the default brevity.
         let (_global, opts) = tv_cli(&["tv", "a.mkv", "--summarize"]);
         assert!(opts.summarize);
+        assert!(!opts.match_together);
         assert!(opts.summary_level.is_none());
 
         // ...and the level flag picks the brevity.
@@ -632,12 +649,53 @@ mod tests {
     }
 
     #[test]
-    fn tv_summary_level_requires_summarize() {
+    fn tv_match_together_flag() {
+        let (_global, opts) = tv_cli(&["tv", "a.mkv", "--match-together"]);
+        assert!(opts.match_together);
+        assert!(!opts.summarize);
+        assert!(opts.summary_level.is_none());
+
+        // The summarize pass honors the level flag, as --summarize does.
+        let (_global, opts) = tv_cli(&[
+            "tv",
+            "a.mkv",
+            "--match-together",
+            "--summary-level",
+            "terse",
+        ]);
+        assert!(opts.match_together);
+        assert_eq!(opts.summary_level, Some(SummaryLevel::Terse));
+    }
+
+    #[test]
+    fn tv_summarize_and_match_together_conflict() {
+        let result =
+            Cli::try_parse_from(["mntk", "tv", "a.mkv", "--summarize", "--match-together"]);
+        assert!(
+            result.is_err(),
+            "--summarize and --match-together are different terminal modes"
+        );
+    }
+
+    #[test]
+    fn tv_summary_level_requires_a_summary_mode() {
+        // Neither --summarize nor --match-together: the level has nothing
+        // to apply to.
         let result = Cli::try_parse_from(["mntk", "tv", "a.mkv", "--summary-level", "terse"]);
         assert!(
             result.is_err(),
-            "--summary-level without --summarize must not parse"
+            "--summary-level without a summary mode must not parse"
         );
+
+        // With either mode, it parses.
+        for mode in ["--summarize", "--match-together"] {
+            let result =
+                Cli::try_parse_from(["mntk", "tv", "a.mkv", mode, "--summary-level", "medium"]);
+            assert!(
+                result.is_ok(),
+                "{mode} --summary-level must parse: {result:?}"
+            );
+        }
     }
 
     #[test]
