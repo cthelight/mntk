@@ -12,7 +12,8 @@ use mntk_core::source::{
 use mntk_core::transport::{Transport, TransportError, TransportResponse, UreqTransport};
 
 use crate::models::{
-    ErrorResponse, ExternalIdsResponse, SearchMovieResponse, SearchTvResponse, SeasonResponse,
+    ErrorResponse, ExternalIdsResponse, FindResponse, SearchMovieResponse, SearchTvResponse,
+    SeasonResponse,
 };
 
 /// The TMDB metadata source (https://www.themoviedb.org).
@@ -182,6 +183,33 @@ impl SeriesSource for TmdbSource {
         let path = format!("/tv/{}/external_ids", series.id.as_str());
         let parsed: ExternalIdsResponse = self.get_json(&path, &[]).ok()?;
         parsed.imdb_id.filter(|id| !id.trim().is_empty())
+    }
+
+    fn by_imdb_id(&self, imdb_id: &str) -> Result<SeriesSearchResult, SourceError> {
+        let path = format!("/find/{imdb_id}");
+        let parsed: FindResponse = self.get_json(&path, &[("external_source", "imdb_id")])?;
+
+        if let Some(entry) = parsed.tv_results.into_iter().next() {
+            return Ok(SeriesSearchResult {
+                // TMDB's numeric id is the canonical handle, as everywhere.
+                id: SourceId::new(entry.id.to_string()),
+                // The id we were asked about: no external-ids round trip.
+                imdb_id: Some(imdb_id.to_string()),
+                title: entry.name,
+                year: parse_year(&entry.first_air_date),
+            });
+        }
+        // A movie carrying the id is a miss worth explaining — the tv
+        // command only renames into the TV layout.
+        if let Some(movie) = parsed.movie_results.first() {
+            return Err(SourceError::NotFound(format!(
+                "{imdb_id} is the movie {} on TMDB, not a series",
+                movie.title
+            )));
+        }
+        Err(SourceError::NotFound(format!(
+            "no series with IMDb id {imdb_id} on TMDB"
+        )))
     }
 }
 
@@ -507,6 +535,66 @@ mod tests {
         // Best-effort: a transport failure only loses the [imdbid-...] tag.
         let source = source(MockTransport::failing("dns lookup failed"));
         assert_eq!(source.imdb_id(&series()), None);
+    }
+
+    // The shape of a real `/find/tt0903747?external_source=imdb_id`
+    // response: the tv hit carries the same shape as a search entry.
+    const FIND_SERIES_OK: &str = r##"
+    {
+        "movie_results": [],
+        "tv_results": [
+            { "id": 1396, "name": "Breaking Bad", "original_name": "Breaking Bad", "first_air_date": "2008-01-20" }
+        ],
+        "person_results": [],
+        "tv_episode_results": [],
+        "tv_season_results": []
+    }
+    "##;
+
+    #[test]
+    fn by_imdb_id_resolves_a_series() {
+        let source = source(MockTransport::json(FIND_SERIES_OK));
+        let resolved = source.by_imdb_id("tt0903747").unwrap();
+
+        assert_eq!(resolved.title, "Breaking Bad");
+        assert_eq!(resolved.id.as_str(), "1396");
+        // The id we were asked about rides along: no external-ids trip.
+        assert_eq!(resolved.imdb_id.as_deref(), Some("tt0903747"));
+        assert_eq!(resolved.year, Some(2008));
+    }
+
+    #[test]
+    fn by_imdb_id_url_is_the_find_endpoint() {
+        let mock = MockTransport::json(FIND_SERIES_OK);
+        let source = source(mock.clone());
+        source.by_imdb_id("tt0903747").unwrap();
+
+        assert_eq!(
+            mock.last_url().as_deref(),
+            Some(
+                "https://api.themoviedb.org/3/find/tt0903747?external_source=imdb_id&api_key=v3key1234567890abcdef1234567890"
+            )
+        );
+    }
+
+    #[test]
+    fn by_imdb_id_explains_a_movie_id() {
+        let source = source(MockTransport::json(
+            r#"{"movie_results": [{"id": 272, "title": "Batman"}], "tv_results": []}"#,
+        ));
+        let err = source.by_imdb_id("tt0036805").unwrap_err();
+        assert!(matches!(err, SourceError::NotFound(_)), "{err:?}");
+        assert!(err.to_string().contains("Batman"), "{err}");
+    }
+
+    #[test]
+    fn by_imdb_id_unknown_id_is_not_found() {
+        let source = source(MockTransport::json(
+            r#"{"tv_results": [], "movie_results": []}"#,
+        ));
+        let err = source.by_imdb_id("tt9999999").unwrap_err();
+        assert!(matches!(err, SourceError::NotFound(_)), "{err:?}");
+        assert!(err.to_string().contains("tt9999999"), "{err}");
     }
 
     #[test]

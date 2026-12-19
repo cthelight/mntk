@@ -31,7 +31,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Movie(opts) => movie::run(opts, cli.global),
-        Command::Tv(opts) => tv::run(opts, cli.global),
+        Command::Tv(opts) => tv::run(*opts, cli.global),
     }
 }
 

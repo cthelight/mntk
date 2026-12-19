@@ -72,6 +72,19 @@ pub(crate) struct ExternalIdsResponse {
     pub imdb_id: Option<String>,
 }
 
+/// The response to a `/find/{imdb_id}?external_source=imdb_id` query.
+///
+/// Only the two lists the tv flow cares about are deserialized; person,
+/// episode, and season hits are ignored. The entries carry the same
+/// shapes as the search endpoints'.
+#[derive(Debug, Deserialize)]
+pub(crate) struct FindResponse {
+    #[serde(default)]
+    pub tv_results: Vec<TvEntry>,
+    #[serde(default)]
+    pub movie_results: Vec<MovieEntry>,
+}
+
 /// TMDB's error envelope, sent alongside non-2xx statuses
 /// (e.g. `{"status_code": 7, "status_message": "Invalid API key..."}`).
 #[derive(Debug, Deserialize)]

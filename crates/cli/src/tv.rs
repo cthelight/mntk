@@ -334,8 +334,9 @@ fn pick_audio_track(tracks: &[mntk_matroska::TrackInfo]) -> Option<&mntk_matrosk
         .or_else(|| tracks.iter().find(|track| track.is_audio()))
 }
 
-/// Identifies the series: the picker TUI in a terminal, the
-/// `--search`/`--select` resolution outside one.
+/// Identifies the series: the `--imdb-id` when given — resolved
+/// directly, no search and no picker — else the picker TUI in a terminal,
+/// the `--search`/`--select` resolution outside one.
 fn choose_series(
     source: &dyn SeriesSource,
     kind: Source,
@@ -343,10 +344,33 @@ fn choose_series(
     files: &[PathBuf],
     embed_imdb_id: bool,
 ) -> Result<SeriesSearchResult> {
+    if let Some(raw) = opts.imdb_id.as_deref() {
+        let id = parse_imdb_id(raw)?;
+        return source
+            .by_imdb_id(&id)
+            .with_context(|| format!("resolving IMDb id {id:?} failed"));
+    }
     if picker_skipped(is_interactive(), opts.select) {
         choose_series_non_interactive(source, opts, files)
     } else {
         choose_series_interactive(source, kind, opts, files, embed_imdb_id)
+    }
+}
+
+/// Validates and normalizes an `--imdb-id` value: `tt` followed by
+/// digits, trimmed and lower-cased.
+///
+/// Checked before any request goes out: a typo'd id would otherwise cost
+/// a round trip to answer "not found" anyway.
+fn parse_imdb_id(raw: &str) -> Result<String> {
+    let id = raw.trim().to_ascii_lowercase();
+    let valid = id
+        .strip_prefix("tt")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    if valid {
+        Ok(id)
+    } else {
+        bail!("invalid IMDb id {raw:?}: expected tt followed by digits (e.g. tt0903747)")
     }
 }
 
@@ -683,6 +707,7 @@ fn is_mkv(path: &Path) -> bool {
 mod tests {
     use super::*;
     use mntk_core::config::TvConfig;
+    use mntk_core::source::{SourceError, SourceId};
 
     fn episode(number: u32) -> EpisodeInfo {
         EpisodeInfo {
@@ -723,6 +748,7 @@ mod tests {
     fn tv_opts(search: Option<&str>, guess: bool) -> TvOpts {
         TvOpts {
             files: Vec::new(),
+            imdb_id: None,
             search: search.map(str::to_string),
             guess,
             select: None,
@@ -741,6 +767,72 @@ mod tests {
             rustitles_workers: None,
             rustitles_asr_parallel: None,
         }
+    }
+
+    #[test]
+    fn parse_imdb_id_validates_and_normalizes() {
+        assert_eq!(parse_imdb_id("tt0903747").unwrap(), "tt0903747");
+        // Trimmed and lower-cased.
+        assert_eq!(parse_imdb_id("  TT0903747 ").unwrap(), "tt0903747");
+
+        // No tt prefix, non-digit tails, and a bare tt are rejected —
+        // before any request goes out.
+        for raw in ["0903747", "tt", "ttabc", "tt0903747x", "", "  "] {
+            let err = parse_imdb_id(raw).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid IMDb id"),
+                "{raw:?}: {err}"
+            );
+        }
+    }
+
+    /// A series source that answers `by_imdb_id` and fails loudly on
+    /// everything else: `--imdb-id` must not search.
+    struct ImdbStubSource;
+
+    impl SeriesSource for ImdbStubSource {
+        fn search_series(&self, _query: &str) -> Result<Vec<SeriesSearchResult>, SourceError> {
+            panic!("--imdb-id must not search");
+        }
+
+        fn list_episodes(
+            &self,
+            _series: &SeriesSearchResult,
+            _season: u32,
+        ) -> Result<Vec<EpisodeInfo>, SourceError> {
+            panic!("--imdb-id resolution does not list episodes");
+        }
+
+        fn by_imdb_id(&self, imdb_id: &str) -> Result<SeriesSearchResult, SourceError> {
+            Ok(SeriesSearchResult {
+                id: SourceId::new(imdb_id.to_string()),
+                imdb_id: Some(imdb_id.to_string()),
+                title: "Breaking Bad".to_string(),
+                year: Some(2008),
+            })
+        }
+    }
+
+    #[test]
+    fn choose_series_resolves_imdb_id_without_searching() {
+        // A search term rides along to prove it is ignored: --imdb-id
+        // conflicts with --search at parse time, so a hand-built opts
+        // is the only way to get here.
+        let mut opts = tv_opts(Some("must not be used"), false);
+        opts.imdb_id = Some("TT0903747".to_string());
+
+        let series = choose_series(&ImdbStubSource, Source::Tmdb, &opts, &[], false).unwrap();
+        assert_eq!(series.title, "Breaking Bad");
+        assert_eq!(series.imdb_id.as_deref(), Some("tt0903747"));
+    }
+
+    #[test]
+    fn choose_series_rejects_a_malformed_imdb_id() {
+        let mut opts = tv_opts(None, false);
+        opts.imdb_id = Some("not-an-id".to_string());
+
+        let err = choose_series(&ImdbStubSource, Source::Tmdb, &opts, &[], false).unwrap_err();
+        assert!(err.to_string().contains("invalid IMDb id"), "{err:#}");
     }
 
     #[test]

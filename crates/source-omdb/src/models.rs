@@ -41,6 +41,29 @@ pub(crate) struct SearchEntry {
     pub r#type: String,
 }
 
+/// The response to an `i=<imdbID>` title lookup.
+#[derive(Debug, Deserialize)]
+pub(crate) struct TitleResponse {
+    /// OMDB uses the strings `"True"`/`"False"` here, not JSON booleans.
+    #[serde(rename = "Response")]
+    pub response: String,
+    /// Present when `response` is `"False"`; carries OMDB's explanation
+    /// (e.g. `"Item not found!"`).
+    #[serde(rename = "Error", default)]
+    pub error: Option<String>,
+    /// Absent when the id is unknown.
+    #[serde(rename = "Title", default)]
+    pub title: String,
+    /// A series reports its run range (`"2008–2013"`); OMDB uses `"N/A"`
+    /// when it does not know the year.
+    #[serde(rename = "Year", default)]
+    pub year: String,
+    /// `"Series"` or `"Movie"` — the detail endpoint capitalizes the
+    /// first letter, so callers compare case-insensitively.
+    #[serde(rename = "Type", default)]
+    pub r#type: String,
+}
+
 /// The response to a `t=<imdbID>&Season=<n>` season query.
 ///
 /// Note: the free API's episode entries carry titles and numbers but **no

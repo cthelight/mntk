@@ -6,7 +6,7 @@ use mntk_core::source::{
 };
 use mntk_core::transport::{Transport, TransportError, UreqTransport};
 
-use crate::models::{SearchResponse, SeasonResponse};
+use crate::models::{SearchResponse, SeasonResponse, TitleResponse};
 
 /// The OMDB metadata source (http://www.omdbapi.com).
 ///
@@ -38,6 +38,10 @@ impl OmdbSource {
 
     fn search_url(&self, query: &str) -> String {
         self.url(&[("apikey", self.api_key.as_str()), ("s", query)])
+    }
+
+    fn id_url(&self, imdb_id: &str) -> String {
+        self.url(&[("apikey", self.api_key.as_str()), ("i", imdb_id)])
     }
 
     fn season_url(&self, imdb_id: &str, season: u32) -> String {
@@ -99,6 +103,47 @@ impl SeriesSource for OmdbSource {
                 year: parse_year(&entry.year),
             })
             .collect())
+    }
+
+    fn by_imdb_id(&self, imdb_id: &str) -> Result<SeriesSearchResult, SourceError> {
+        let response = self
+            .transport
+            .get(&self.id_url(imdb_id))
+            .map_err(|error: TransportError| SourceError::Transport(error.to_string()))?;
+        if !(200..300).contains(&response.status) {
+            return Err(SourceError::Http(response.status, None));
+        }
+
+        let parsed: TitleResponse = serde_json::from_str(&response.body)
+            .map_err(|error| SourceError::Parse(error.to_string()))?;
+        if parsed.response != "True" {
+            let detail = parsed.error.unwrap_or_else(|| "no results".to_string());
+            return Err(SourceError::NotFound(detail));
+        }
+        // The lookup answers for movies and episodes too; the tv command
+        // only renames into the TV layout, so anything else is a miss
+        // worth explaining.
+        if !parsed.r#type.eq_ignore_ascii_case("series") {
+            let reported = parsed.r#type.to_ascii_lowercase();
+            let kind = if reported.is_empty() {
+                "title"
+            } else {
+                reported.as_str()
+            };
+            return Err(SourceError::NotFound(format!(
+                "{imdb_id} is a {kind} on OMDB, not a series"
+            )));
+        }
+
+        Ok(SeriesSearchResult {
+            // On OMDB the canonical id *is* the IMDB id.
+            id: SourceId::new(imdb_id.to_string()),
+            imdb_id: Some(imdb_id.to_string()),
+            title: parsed.title,
+            // Series report a run range ("2008–2013"), which parse_year
+            // does not read — same as on the search endpoint.
+            year: parse_year(&parsed.year),
+        })
     }
 
     fn list_episodes(
@@ -494,6 +539,61 @@ mod tests {
         let err = source.search_series("  ").unwrap_err();
         assert!(matches!(err, SourceError::NotFound(_)), "{err:?}");
         assert!(mock.last_url().is_none(), "no request may be sent");
+    }
+
+    // The shape of a real `i=tt0903747` lookup: capitalized `Type`
+    // (detail endpoint) and a series' run range as `Year`.
+    const TITLE_SERIES_OK: &str = r##"
+    {
+        "Title": "Breaking Bad",
+        "Year": "2008–2013",
+        "imdbID": "tt0903747",
+        "Type": "Series",
+        "Response": "True"
+    }
+    "##;
+
+    #[test]
+    fn by_imdb_id_resolves_a_series() {
+        let source = source(MockTransport::json(TITLE_SERIES_OK));
+        let series = source.by_imdb_id("tt0903747").unwrap();
+
+        assert_eq!(series.title, "Breaking Bad");
+        assert_eq!(series.id.as_str(), "tt0903747");
+        assert_eq!(series.imdb_id.as_deref(), Some("tt0903747"));
+        // Series report a run range; the year stays unknown, as on search.
+        assert_eq!(series.year, None);
+    }
+
+    #[test]
+    fn by_imdb_id_url_uses_the_i_parameter() {
+        let mock = MockTransport::json(TITLE_SERIES_OK);
+        let source = source(mock.clone());
+        source.by_imdb_id("tt0903747").unwrap();
+
+        assert_eq!(
+            mock.last_url().as_deref(),
+            Some("http://omdb.example.com/?apikey=secret&i=tt0903747")
+        );
+    }
+
+    #[test]
+    fn by_imdb_id_rejects_a_movie_id() {
+        let source = source(MockTransport::json(
+            r#"{"Title": "The Matrix", "Year": "1999", "Type": "Movie", "Response": "True"}"#,
+        ));
+        let err = source.by_imdb_id("tt0133093").unwrap_err();
+        assert!(matches!(err, SourceError::NotFound(_)), "{err:?}");
+        assert!(err.to_string().contains("movie"), "{err}");
+    }
+
+    #[test]
+    fn by_imdb_id_unknown_id_is_not_found() {
+        let source = source(MockTransport::json(
+            r#"{"Response": "False", "Error": "Item not found!"}"#,
+        ));
+        let err = source.by_imdb_id("tt9999999").unwrap_err();
+        assert!(err.to_string().contains("Item not found"), "{err}");
     }
 
     #[test]

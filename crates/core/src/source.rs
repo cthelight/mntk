@@ -125,6 +125,14 @@ pub trait SeriesSource {
         let _ = series;
         None
     }
+
+    /// Resolves the series carrying the IMDb id `imdb_id`.
+    ///
+    /// The id is expected pre-validated (`tt` followed by digits) —
+    /// sources may embed it into request paths. `NotFound` when no series
+    /// carries the id, including when the id belongs to a movie: the tv
+    /// command only renames into the TV layout.
+    fn by_imdb_id(&self, imdb_id: &str) -> Result<SeriesSearchResult, SourceError>;
 }
 
 /// Errors returned by a metadata source.
@@ -197,12 +205,17 @@ mod tests {
         ) -> Result<Vec<EpisodeInfo>, SourceError> {
             Ok(Vec::new())
         }
+
+        fn by_imdb_id(&self, _imdb_id: &str) -> Result<SeriesSearchResult, SourceError> {
+            Err(SourceError::NotFound("stub".to_string()))
+        }
     }
 
     #[test]
     fn series_trait_is_object_safe() {
         let source: Box<dyn SeriesSource> = Box::new(StubSeriesSource);
         assert!(source.search_series("anything").unwrap().is_empty());
+        assert!(source.by_imdb_id("tt0903747").is_err());
         // The default imdb_id implementation answers None.
         let series = SeriesSearchResult {
             id: SourceId::new("533"),

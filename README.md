@@ -184,6 +184,7 @@ mntk tv [OPTIONS] <FILES>...
 
 | Flag | Description |
 |---|---|
+| `--imdb-id <ID>` | The series' IMDb id (e.g. `tt0903747`), resolved directly — no search, no picker, terminal or not. The stable identity: unlike `--search` plus `--select`, a changed result ranking cannot perturb it. Mutually exclusive with `--search`, `--guess`, and `--select`. |
 | `--search <TITLE>` | Series search term. In a terminal this prefills the input box (editable); outside a terminal it is used directly. |
 | `--guess` | Derive the search term from the first file name (bracketed tags and episode markers like `S01E02` dropped). Mutually exclusive with `--search`. |
 | `--select <N>` | Pick series result N (1-based) without prompting — even in a terminal, the series resolves directly (no picker). |
@@ -203,8 +204,8 @@ mntk tv [OPTIONS] <FILES>...
 | `--rustitles-asr-parallel <K>` | Concurrent voice-activity window workers for transcription. Default: rustitles splits its thread budget automatically, keeping ≥4 threads per worker. |
 
 Series selection, the season prompt, and the rename preview use the same
-dialog TUI as `mntk movie` — unless `--select <N>` is given, which
-resolves the series directly and skips the picker.
+dialog TUI as `mntk movie` — unless `--imdb-id <ID>` or `--select <N>`
+is given, which resolve the series directly and skip the picker.
 
 ### Name density
 

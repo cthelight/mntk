@@ -79,7 +79,7 @@ pub enum Command {
     /// Search for a movie and rename the file into "<Title (Year)>/".
     Movie(MovieOpts),
     /// Match MKV subtitle text to episodes and rename into the TV layout.
-    Tv(TvOpts),
+    Tv(Box<TvOpts>),
 }
 
 /// Options for `mntk movie`.
@@ -168,6 +168,15 @@ pub struct TvOpts {
     /// MKV files, or directories to scan recursively for them.
     #[arg(required = true)]
     pub files: Vec<PathBuf>,
+
+    /// The series' IMDb id (e.g. `tt0903747`), resolved directly.
+    ///
+    /// Skips the series search — and the picker, terminal or not. Unlike
+    /// `--search` plus `--select`, the identification cannot be perturbed
+    /// by a changed result ranking: the id is the title's stable identity.
+    /// Mutually exclusive with the search flags.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["search", "guess", "select"])]
+    pub imdb_id: Option<String>,
 
     /// Search term for the series. In a terminal this prefills the input
     /// box (still editable); outside a terminal it is used directly.
@@ -314,7 +323,7 @@ mod tests {
         let Command::Tv(opts) = cli.command else {
             panic!("expected the tv subcommand");
         };
-        (cli.global, opts)
+        (cli.global, *opts)
     }
 
     #[test]
@@ -422,6 +431,7 @@ mod tests {
         let (_global, opts) = tv_cli(&["tv", "episodes/"]);
 
         assert_eq!(opts.files, vec![PathBuf::from("episodes/")]);
+        assert!(opts.imdb_id.is_none());
         assert!(opts.search.is_none());
         assert!(opts.select.is_none());
         assert!(opts.season.is_none());
@@ -524,6 +534,29 @@ mod tests {
             result.is_err(),
             "--search and --guess must be mutually exclusive"
         );
+    }
+
+    #[test]
+    fn tv_imdb_id_flag() {
+        let (_global, opts) = tv_cli(&["tv", "s01.mkv", "--imdb-id", "tt0903747"]);
+        assert_eq!(opts.imdb_id.as_deref(), Some("tt0903747"));
+    }
+
+    #[test]
+    fn tv_imdb_id_conflicts_with_the_search_flags() {
+        for conflicting in [
+            vec!["--search", "breaking bad"],
+            vec!["--guess"],
+            vec!["--select", "1"],
+        ] {
+            let mut args = vec!["mntk", "tv", "a.mkv", "--imdb-id", "tt0903747"];
+            args.extend(conflicting.iter().copied());
+            let result = Cli::try_parse_from(args.iter().copied());
+            assert!(
+                result.is_err(),
+                "--imdb-id must be mutually exclusive with {conflicting:?}"
+            );
+        }
     }
 
     #[test]
