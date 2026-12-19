@@ -28,6 +28,7 @@ use mntk_matcher_llm::{
 
 use crate::cli::{GlobalOpts, Source, TvOpts};
 use crate::movie::{Interrupted, derive_query, is_interactive, move_file};
+use crate::rustitles::Tool;
 use crate::tui::{self, Choice};
 
 /// The model's confidence below which a file is left alone.
@@ -127,11 +128,7 @@ fn process_file(
     base: &Path,
     claimed: &mut HashSet<u32>,
 ) -> Result<bool> {
-    let rustitles = opts
-        .rustitles
-        .as_deref()
-        .unwrap_or_else(|| Path::new("rustitles"));
-    let subtitles = extract_text(file, rustitles)?;
+    let subtitles = extract_text(file, &rustitles_tool(opts))?;
     let text = truncate_subtitle(&subtitles, subtitle_chars);
     // The file's length is matching context, not a requirement: a file
     // that declares no usable duration still gets matched, just without
@@ -246,6 +243,21 @@ fn checked_episodes(
     Ok(matched)
 }
 
+/// The rustitles invocation for this run: the `--rustitles` binary (else
+/// `rustitles` on the PATH) with the tuning flags as given — unset
+/// tuning is rustitles' own business.
+fn rustitles_tool(opts: &TvOpts) -> Tool {
+    let mut tool = Tool::new(
+        opts.rustitles
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("rustitles")),
+    );
+    tool.workers = opts.rustitles_workers;
+    tool.model_size = opts.rustitles_model_size.clone();
+    tool.asr_parallel = opts.rustitles_asr_parallel;
+    tool
+}
+
 /// Extracts the subtitle text of one MKV file.
 ///
 /// Prefers an enabled, non-forced text track, then any enabled text
@@ -254,9 +266,8 @@ fn checked_episodes(
 /// support: the picked bitmap track goes through [`crate::rustitles`],
 /// and the tool's SRT output becomes the text. Files with no subtitle
 /// track at all fall back to transcribing an audio track with
-/// rustitles' speech-to-text. `rustitles` is the `--rustitles` path, or
-/// `rustitles` on the PATH.
-fn extract_text(file: &Path, rustitles: &Path) -> Result<String> {
+/// rustitles' speech-to-text.
+fn extract_text(file: &Path, tool: &Tool) -> Result<String> {
     let tracks = mntk_matroska::list_tracks(file)
         .with_context(|| format!("failed to read {}", file.display()))?;
     let track = tracks
@@ -274,14 +285,14 @@ fn extract_text(file: &Path, rustitles: &Path) -> Result<String> {
                 "mntk: {} has bitmap-only subtitles; converting with rustitles, this may take a while...",
                 file.display()
             );
-            return crate::rustitles::bitmap_to_text(file, bitmap.number, rustitles);
+            return crate::rustitles::bitmap_to_text(file, bitmap.number, tool);
         }
         if let Some(audio) = pick_audio_track(&tracks) {
             eprintln!(
                 "mntk: {} has no subtitles; transcribing its audio track with rustitles, this may take a while...",
                 file.display()
             );
-            return crate::rustitles::speech_to_text(file, audio.number, rustitles);
+            return crate::rustitles::speech_to_text(file, audio.number, tool);
         }
         bail!("no subtitle or audio tracks found");
     };
@@ -725,6 +736,9 @@ mod tests {
             subtitle_chars: None,
             name_density: None,
             rustitles: None,
+            rustitles_model_size: None,
+            rustitles_workers: None,
+            rustitles_asr_parallel: None,
         }
     }
 
@@ -852,6 +866,27 @@ mod tests {
         // A file name that is nothing but markers guesses nothing.
         let files = [PathBuf::from("S01E02.mkv")];
         assert_eq!(series_seed(&opts, &files), tui::Seed::Empty);
+    }
+
+    #[test]
+    fn rustitles_tool_maps_the_flags() {
+        // Unset: the PATH lookup and rustitles' own tuning defaults.
+        let tool = rustitles_tool(&tv_opts(None, false));
+        assert_eq!(tool.binary, PathBuf::from("rustitles"));
+        assert!(tool.workers.is_none());
+        assert!(tool.model_size.is_none());
+        assert!(tool.asr_parallel.is_none());
+
+        let mut opts = tv_opts(None, false);
+        opts.rustitles = Some(PathBuf::from("/opt/rustitles"));
+        opts.rustitles_workers = Some(6);
+        opts.rustitles_model_size = Some("small".to_string());
+        opts.rustitles_asr_parallel = Some(2);
+        let tool = rustitles_tool(&opts);
+        assert_eq!(tool.binary, PathBuf::from("/opt/rustitles"));
+        assert_eq!(tool.workers, Some(6));
+        assert_eq!(tool.model_size.as_deref(), Some("small"));
+        assert_eq!(tool.asr_parallel, Some(2));
     }
 
     #[test]

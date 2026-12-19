@@ -198,6 +198,9 @@ mntk tv [OPTIONS] <FILES>...
 | `--llm-timeout <SECONDS>` | Total time budget for one LLM request (each retry gets the full budget). Overrides `llm.timeout_secs`; default 30 s — raise it for slow local models with long prompts. |
 | `--subtitle-chars <N>` | Subtitle-text budget per request; overrides `tv.subtitle_chars` (default 24000); longer text is trimmed head and tail. |
 | `--rustitles <PATH>` | Path to the `rustitles` binary for bitmap-only (PGS/VobSub) OCR and, when a file has no subtitles at all, audio transcription (Whisper). Default: `rustitles` on the PATH. |
+| `--rustitles-model-size <SIZE>` | Whisper preset for the audio fallback: `tiny`, `base` (default), `small`, `medium`, `large`, or `turbo`. Downloaded to rustitles' cache on first use. |
+| `--rustitles-workers <N>` | Threads for rustitles: whisper inference when transcribing, Tesseract workers for bitmap OCR. Default: rustitles' own — the core count, capped at 8. |
+| `--rustitles-asr-parallel <K>` | Concurrent voice-activity window workers for transcription. Default: rustitles splits its thread budget automatically, keeping ≥4 threads per worker. |
 
 Series selection, the season prompt, and the rename preview use the same
 dialog TUI as `mntk movie`.

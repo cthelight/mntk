@@ -266,6 +266,33 @@ pub struct TvOpts {
     /// Without this flag, `rustitles` is looked up on the PATH.
     #[arg(long, value_name = "PATH")]
     pub rustitles: Option<PathBuf>,
+
+    /// Whisper model preset for the audio fallback: tiny, base, small,
+    /// medium, large, or turbo.
+    ///
+    /// Passed to rustitles as --model-size; rustitles downloads the
+    /// preset to its cache on first use (its own default is base). Only
+    /// meaningful for files matched via speech-to-text.
+    #[arg(long, value_name = "SIZE")]
+    pub rustitles_model_size: Option<String>,
+
+    /// Threads for the rustitles subprocess (--workers): whisper
+    /// inference threads when transcribing, Tesseract workers when
+    /// OCRing bitmap subtitles.
+    ///
+    /// rustitles clamps to the logical core count — its spin-waiting
+    /// threads thrash when oversubscribed. Without this flag, rustitles'
+    /// own default applies (the core count, capped at 8).
+    #[arg(long, value_name = "N")]
+    pub rustitles_workers: Option<usize>,
+
+    /// Concurrent voice-activity window workers for transcription
+    /// (--asr-parallel).
+    ///
+    /// Without this flag, rustitles splits its thread budget
+    /// automatically, keeping at least 4 threads per worker.
+    #[arg(long, value_name = "K")]
+    pub rustitles_asr_parallel: Option<usize>,
 }
 
 #[cfg(test)]
@@ -412,6 +439,10 @@ mod tests {
         assert!(opts.llm_timeout.is_none());
         // Unset: rustitles is looked up on the PATH.
         assert!(opts.rustitles.is_none());
+        // Unset: rustitles' own tuning defaults apply.
+        assert!(opts.rustitles_model_size.is_none());
+        assert!(opts.rustitles_workers.is_none());
+        assert!(opts.rustitles_asr_parallel.is_none());
     }
 
     #[test]
@@ -444,6 +475,12 @@ mod tests {
             "8000",
             "--rustitles",
             "/usr/local/bin/rustitles",
+            "--rustitles-model-size",
+            "small",
+            "--rustitles-workers",
+            "6",
+            "--rustitles-asr-parallel",
+            "2",
         ]);
 
         assert_eq!(
@@ -473,6 +510,9 @@ mod tests {
             opts.rustitles,
             Some(PathBuf::from("/usr/local/bin/rustitles"))
         );
+        assert_eq!(opts.rustitles_model_size.as_deref(), Some("small"));
+        assert_eq!(opts.rustitles_workers, Some(6));
+        assert_eq!(opts.rustitles_asr_parallel, Some(2));
     }
 
     #[test]
