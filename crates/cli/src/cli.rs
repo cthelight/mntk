@@ -102,7 +102,8 @@ pub struct MovieOpts {
     #[arg(long)]
     pub guess: bool,
 
-    /// Pick result N (1-based) without prompting.
+    /// Pick result N (1-based) without prompting — the result resolves
+    /// directly even in a terminal.
     #[arg(long)]
     pub select: Option<u32>,
 
@@ -180,7 +181,8 @@ pub struct TvOpts {
     #[arg(long)]
     pub guess: bool,
 
-    /// Pick series result N (1-based) without prompting.
+    /// Pick series result N (1-based) without prompting — the series
+    /// resolves directly even in a terminal.
     #[arg(long)]
     pub select: Option<u32>,
 

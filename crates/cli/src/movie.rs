@@ -77,10 +77,10 @@ fn choose_result(
     opts: &MovieOpts,
     embed_imdb_id: bool,
 ) -> Result<MovieSearchResult> {
-    if is_interactive() {
-        choose_interactive(source, opts, embed_imdb_id)
-    } else {
+    if picker_skipped(is_interactive(), opts.select) {
         choose_non_interactive(source, opts)
+    } else {
+        choose_interactive(source, opts, embed_imdb_id)
     }
 }
 
@@ -88,6 +88,13 @@ fn choose_result(
 /// to stdout.
 pub(crate) fn is_interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// Whether the choice resolves without the picker TUI: `--select N`
+/// promises "without prompting" even in a terminal, and a session
+/// without a TTY has no picker to run at all.
+pub(crate) fn picker_skipped(interactive: bool, select: Option<u32>) -> bool {
+    select.is_some() || !interactive
 }
 
 fn choose_interactive(
@@ -139,7 +146,7 @@ fn choose_non_interactive(source: &dyn MovieSource, opts: &MovieOpts) -> Result<
         .term()
         .ok_or_else(|| {
             anyhow!(
-                "no TTY detected: pass --search <TITLE>, or --guess to derive a term from the file name"
+                "no search term: pass --search <TITLE>, or --guess to derive a term from the file name"
             )
         })?
         .to_string();
@@ -326,9 +333,20 @@ mod tests {
         let source = StubSource(vec![]);
         let error = choose_non_interactive(&source, &opts(None, None)).unwrap_err();
         let message = error.to_string();
-        assert!(message.contains("no TTY detected"), "{message}");
+        assert!(message.contains("no search term"), "{message}");
         assert!(message.contains("--search"), "{message}");
         assert!(message.contains("--guess"), "{message}");
+    }
+
+    #[test]
+    fn picker_skipped_dispatch_matrix() {
+        // Terminal, no --select: the picker runs.
+        assert!(!picker_skipped(true, None));
+        // Terminal, --select given: its "without prompting" contract wins.
+        assert!(picker_skipped(true, Some(1)));
+        // No TTY: there is no picker to run, --select or not.
+        assert!(picker_skipped(false, None));
+        assert!(picker_skipped(false, Some(2)));
     }
 
     #[test]

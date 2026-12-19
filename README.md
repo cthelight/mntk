@@ -58,7 +58,7 @@ mntk movie [OPTIONS] <FILE>
 |---|---|
 | `--search <TITLE>` | Search term. In a terminal this prefills the input box (editable); outside a terminal it is used directly. |
 | `--guess` | Derive the search term from the file name (bracketed tags dropped, tokens stop after the first year). Mutually exclusive with `--search`. |
-| `--select <N>` | Pick result N (1-based) without prompting. |
+| `--select <N>` | Pick result N (1-based) without prompting — even in a terminal, the result resolves directly (no picker). |
 | `--dry-run` | Print the planned move without touching anything. |
 | `--force` | Overwrite an existing file at the destination. |
 | `--no-imdb-id` | Do not embed the `[imdbid-…]` tag in the file name. |
@@ -186,7 +186,7 @@ mntk tv [OPTIONS] <FILES>...
 |---|---|
 | `--search <TITLE>` | Series search term. In a terminal this prefills the input box (editable); outside a terminal it is used directly. |
 | `--guess` | Derive the search term from the first file name (bracketed tags and episode markers like `S01E02` dropped). Mutually exclusive with `--search`. |
-| `--select <N>` | Pick series result N (1-based) without prompting. |
+| `--select <N>` | Pick series result N (1-based) without prompting — even in a terminal, the series resolves directly (no picker). |
 | `--season <N>` | The season the files belong to. Without it, a terminal prompts (prefilled from an `Sxx` hint in the file names, else 1); a non-interactive session falls back to the hint and otherwise fails. |
 | `--dry-run` | Print the rename plans without touching anything. |
 | `--force` | Overwrite an existing file at a destination. |
@@ -203,7 +203,8 @@ mntk tv [OPTIONS] <FILES>...
 | `--rustitles-asr-parallel <K>` | Concurrent voice-activity window workers for transcription. Default: rustitles splits its thread budget automatically, keeping ≥4 threads per worker. |
 
 Series selection, the season prompt, and the rename preview use the same
-dialog TUI as `mntk movie`.
+dialog TUI as `mntk movie` — unless `--select <N>` is given, which
+resolves the series directly and skips the picker.
 
 ### Name density
 

@@ -27,7 +27,7 @@ use mntk_matcher_llm::{
 };
 
 use crate::cli::{GlobalOpts, Source, TvOpts};
-use crate::movie::{Interrupted, derive_query, is_interactive, move_file};
+use crate::movie::{Interrupted, derive_query, is_interactive, move_file, picker_skipped};
 use crate::rustitles::Tool;
 use crate::tui::{self, Choice};
 
@@ -334,7 +334,8 @@ fn pick_audio_track(tracks: &[mntk_matroska::TrackInfo]) -> Option<&mntk_matrosk
         .or_else(|| tracks.iter().find(|track| track.is_audio()))
 }
 
-/// Identifies the series the files belong to.
+/// Identifies the series: the picker TUI in a terminal, the
+/// `--search`/`--select` resolution outside one.
 fn choose_series(
     source: &dyn SeriesSource,
     kind: Source,
@@ -342,10 +343,10 @@ fn choose_series(
     files: &[PathBuf],
     embed_imdb_id: bool,
 ) -> Result<SeriesSearchResult> {
-    if is_interactive() {
-        choose_series_interactive(source, kind, opts, files, embed_imdb_id)
-    } else {
+    if picker_skipped(is_interactive(), opts.select) {
         choose_series_non_interactive(source, opts, files)
+    } else {
+        choose_series_interactive(source, kind, opts, files, embed_imdb_id)
     }
 }
 
@@ -439,7 +440,7 @@ fn choose_series_non_interactive(
         .term()
         .ok_or_else(|| {
             anyhow!(
-                "no TTY detected: pass --search <TITLE>, or --guess to derive a term from the file names"
+                "no search term: pass --search <TITLE>, or --guess to derive a term from the file names"
             )
         })?
         .to_string();
