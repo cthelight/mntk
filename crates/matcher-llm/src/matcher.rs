@@ -36,9 +36,8 @@ pub struct MatchResult {
 /// One file's identification in a global, all-files-at-once match.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileMatch {
-    /// The file's number in the prompt — its position in the request's
-    /// file list, plus one.
-    pub file: usize,
+    /// The file's label, as shown in the prompt.
+    pub file: String,
     /// The episode numbers the file holds, in the order they appear in
     /// the file (deduplicated).
     pub episodes: Vec<u32>,
@@ -165,10 +164,10 @@ impl LlmMatcher {
     /// two files, each episode to the file that describes it best.
     ///
     /// A reply that cannot be parsed is retried once with a sterner
-    /// instruction, as in [`LlmMatcher::match_subtitles`]. Entries whose
-    /// file number is out of range or repeated are dropped leniently —
-    /// the affected files simply go unmatched — while a malformed reply
-    /// fails the parse and triggers the retry.
+    /// instruction, as in [`LlmMatcher::match_subtitles`]. Entries with
+    /// a repeated or unknown label are ignored leniently — the affected
+    /// files simply go unmatched — while a malformed reply fails the
+    /// parse and triggers the retry.
     pub fn match_together(
         &self,
         request: &GlobalMatchRequest<'_>,
@@ -336,10 +335,10 @@ struct GlobalMatchJson {
     matches: Vec<GlobalMatchEntry>,
 }
 
-/// One entry of the global match: a file number and its identification.
+/// One entry of the global match: a file label and its identification.
 #[derive(Debug, Deserialize)]
 struct GlobalMatchEntry {
-    file: usize,
+    file: String,
     #[serde(default)]
     episodes: Vec<u32>,
     #[serde(default)]
@@ -351,10 +350,10 @@ struct GlobalMatchEntry {
 /// Parses the model's global reply into one [`FileMatch`] per file.
 ///
 /// Markdown fences and surrounding prose are tolerated, as in
-/// [`parse_match_content`]. Entries are deduplicated by file number (the
-/// first wins) and file number 0 is dropped — the prompt numbers files
-/// from 1. Numbers beyond the batch are kept here: the caller only ever
-/// looks up the files it sent, so extras go unused.
+/// [`parse_match_content`]. Entries are deduplicated by label (the
+/// first wins). Unknown labels — a mangled or invented one — are kept
+/// here: the caller only ever looks up the labels it sent, so such an
+/// entry simply leaves its file unmatched.
 fn parse_global_content(content: &str) -> Result<Vec<FileMatch>, MatchError> {
     let candidate = extract_json_object(content)
         .ok_or_else(|| MatchError::Parse("reply contained no JSON object".to_string()))?;
@@ -362,9 +361,9 @@ fn parse_global_content(content: &str) -> Result<Vec<FileMatch>, MatchError> {
         .map_err(|error| MatchError::Parse(format!("global match JSON: {error}")))?;
 
     let mut matches: Vec<FileMatch> = Vec::new();
-    let mut seen_files = HashSet::new();
+    let mut seen_labels = HashSet::new();
     for entry in parsed.matches {
-        if entry.file == 0 || !seen_files.insert(entry.file) {
+        if !seen_labels.insert(entry.file.clone()) {
             continue;
         }
         // Deduplicate while keeping the file order the model reported.
@@ -916,12 +915,12 @@ mod tests {
     #[test]
     fn match_together_sends_a_chat_request() {
         let mock = MockTransport::with_replies(&[reply(
-            r#"{"matches": [{"file": 1, "episodes": [1], "confidence": 0.9, "reason": "pilot"}]}"#,
+            r#"{"matches": [{"file": "kxt", "episodes": [1], "confidence": 0.9, "reason": "pilot"}]}"#,
         )]);
         let matcher = matcher(mock.clone());
         let episodes = episodes();
         let files = [FileSummary {
-            path: "bb.s01e01.mkv",
+            id: "kxt",
             duration: None,
             summary: "A chemistry teacher starts cooking meth.",
         }];
@@ -930,7 +929,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].file, 1);
+        assert_eq!(result[0].file, "kxt");
         assert_eq!(result[0].episodes, vec![1]);
         assert_eq!(
             mock.last_url().as_deref(),
@@ -962,18 +961,18 @@ mod tests {
         // optional fields: all tolerated.
         let mock = MockTransport::with_replies(&[reply(&format!(
             "Sure!\n{}\nHope that helps!",
-            r#"{"matches": [{"file": 2, "episodes": [3, 3]}, {"file": 1}]}"#
+            r#"{"matches": [{"file": "mzp", "episodes": [3, 3]}, {"file": "kxt"}]}"#
         ))]);
         let matcher = matcher(mock.clone());
         let episodes = episodes();
         let files = [
             FileSummary {
-                path: "a.mkv",
+                id: "kxt",
                 duration: None,
                 summary: "s1",
             },
             FileSummary {
-                path: "b.mkv",
+                id: "mzp",
                 duration: None,
                 summary: "s2",
             },
@@ -983,27 +982,27 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.len(), 2);
-        let second = result.iter().find(|m| m.file == 2).expect("file 2");
+        let second = result.iter().find(|m| m.file == "mzp").expect("mzp");
         assert_eq!(second.episodes, vec![3], "repeated episodes deduplicate");
-        let first = result.iter().find(|m| m.file == 1).expect("file 1");
+        let first = result.iter().find(|m| m.file == "kxt").expect("kxt");
         assert!(first.episodes.is_empty());
         assert_eq!(first.confidence, 0.0, "missing confidence is zero");
         assert_eq!(first.reason, "", "missing reason is empty");
     }
 
     #[test]
-    fn match_together_drops_zero_and_repeated_file_numbers() {
+    fn match_together_drops_repeated_labels_and_keeps_unknown_ones() {
         let mock = MockTransport::with_replies(&[reply(
             r#"{"matches": [
-                {"file": 0, "episodes": [1]},
-                {"file": 1, "episodes": [1], "confidence": 0.9},
-                {"file": 1, "episodes": [2], "confidence": 0.1}
+                {"file": "kxt", "episodes": [1], "confidence": 0.9},
+                {"file": "kxt", "episodes": [2], "confidence": 0.1},
+                {"file": "zzq", "episodes": [3], "confidence": 0.8}
             ]}"#,
         )]);
         let matcher = matcher(mock.clone());
         let episodes = episodes();
         let files = [FileSummary {
-            path: "a.mkv",
+            id: "kxt",
             duration: None,
             summary: "s",
         }];
@@ -1011,31 +1010,34 @@ mod tests {
             .match_together(&global_request(&files, &episodes))
             .unwrap();
 
-        // File 0 is not a file, and the second entry for file 1 loses.
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].file, 1);
-        assert_eq!(result[0].episodes, vec![1]);
-        assert!((result[0].confidence - 0.9).abs() < f64::EPSILON);
+        // The second entry for kxt loses, and the unknown label zzq is
+        // kept: the caller only looks up the labels it sent, so such an
+        // entry simply goes unused.
+        assert_eq!(result.len(), 2);
+        let kxt = result.iter().find(|m| m.file == "kxt").expect("kxt");
+        assert_eq!(kxt.episodes, vec![1]);
+        assert!((kxt.confidence - 0.9).abs() < f64::EPSILON);
+        assert!(result.iter().any(|m| m.file == "zzq"));
     }
 
     #[test]
     fn match_together_clamps_confidence() {
         let mock = MockTransport::with_replies(&[reply(
             r#"{"matches": [
-                {"file": 1, "episodes": [1], "confidence": 95},
-                {"file": 2, "episodes": [2], "confidence": -0.2}
+                {"file": "kxt", "episodes": [1], "confidence": 95},
+                {"file": "mzp", "episodes": [2], "confidence": -0.2}
             ]}"#,
         )]);
         let matcher = matcher(mock.clone());
         let episodes = episodes();
         let files = [
             FileSummary {
-                path: "a.mkv",
+                id: "kxt",
                 duration: None,
                 summary: "s1",
             },
             FileSummary {
-                path: "b.mkv",
+                id: "mzp",
                 duration: None,
                 summary: "s2",
             },
@@ -1044,8 +1046,14 @@ mod tests {
             .match_together(&global_request(&files, &episodes))
             .unwrap();
 
-        assert_eq!(result.iter().find(|m| m.file == 1).unwrap().confidence, 1.0);
-        assert_eq!(result.iter().find(|m| m.file == 2).unwrap().confidence, 0.0);
+        assert_eq!(
+            result.iter().find(|m| m.file == "kxt").unwrap().confidence,
+            1.0
+        );
+        assert_eq!(
+            result.iter().find(|m| m.file == "mzp").unwrap().confidence,
+            0.0
+        );
     }
 
     #[test]
@@ -1053,13 +1061,13 @@ mod tests {
         let mock = MockTransport::with_replies(&[
             reply("I think file 1 is the pilot, but no JSON I'm afraid."),
             reply(
-                r#"{"matches": [{"file": 1, "episodes": [1], "confidence": 0.8, "reason": "r"}]}"#,
+                r#"{"matches": [{"file": "kxt", "episodes": [1], "confidence": 0.8, "reason": "r"}]}"#,
             ),
         ]);
         let matcher = matcher(mock.clone());
         let episodes = episodes();
         let files = [FileSummary {
-            path: "a.mkv",
+            id: "kxt",
             duration: None,
             summary: "s",
         }];
@@ -1080,7 +1088,7 @@ mod tests {
         let matcher = matcher(mock.clone());
         let episodes = episodes();
         let files = [FileSummary {
-            path: "a.mkv",
+            id: "kxt",
             duration: None,
             summary: "s",
         }];
@@ -1097,12 +1105,12 @@ mod tests {
         // Valid envelope, but the match JSON lacks the matches field.
         let mock = MockTransport::with_replies(&[
             reply(r#"{"confidence": 0.9}"#),
-            reply(r#"{"matches": [{"file": 1, "episodes": [1]}]}"#),
+            reply(r#"{"matches": [{"file": "kxt", "episodes": [1]}]}"#),
         ]);
         let matcher = matcher(mock.clone());
         let episodes = episodes();
         let files = [FileSummary {
-            path: "a.mkv",
+            id: "kxt",
             duration: None,
             summary: "s",
         }];
@@ -1120,7 +1128,7 @@ mod tests {
         let matcher = matcher(mock.clone());
         let episodes = episodes();
         let files = [FileSummary {
-            path: "a.mkv",
+            id: "kxt",
             duration: None,
             summary: "s",
         }];
@@ -1137,7 +1145,7 @@ mod tests {
         let matcher = matcher(MockTransport::failing("connection refused"));
         let episodes = episodes();
         let files = [FileSummary {
-            path: "a.mkv",
+            id: "kxt",
             duration: None,
             summary: "s",
         }];

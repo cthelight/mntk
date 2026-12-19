@@ -226,11 +226,16 @@ mntk tv --match-together --summary-level detailed ~/Downloads/episodes
   `--summarize` mode. Files that fail there never reach the matching pass;
   their errors are reported and counted like any other skip.
 - The matching pass sees the episode list (titles, plots, runtimes) and
-  every file's path, length, and summary. The prompt states the global
-  rules — no episode to two files, best overall assignment, multi-episode
-  files in order, recap text is not new content, lengths must add up — and
-  the reply is the same JSON contract, retried once on an unparseable
-  answer.
+  every file's length and summary — never the file name or its position:
+  an episode marker in a file name is often the very thing that is wrong,
+  and a batch sorted by name invites the easy wrong answer "the first
+  file is episode one". Files are identified by an arbitrary three-letter
+  label (no digits, so nothing in a label can be read as an episode
+  number), and the prompt says the labels carry no episode information.
+  The prompt also states the global rules — no episode to two files, best
+  overall assignment, multi-episode files in order, recap text is not new
+  content, lengths must add up — and the reply is the same JSON contract,
+  retried once on an unparseable answer.
 - Matching finishes before the first rename: a failed match leaves every
   file in place. Afterwards the usual guard rails apply — the confidence
   floor, episodes the season lacks, and (belt and braces) an episode an

@@ -108,10 +108,20 @@ fn push_episode_list(prompt: &mut String, episodes: &[EpisodeInfo]) {
 }
 
 /// One file's summary, as the global matcher sees it.
+///
+/// The file's name is deliberately absent: an episode marker in a file
+/// name is often the very thing that is wrong — the reason the file is
+/// being matched at all — and showing it would anchor the model onto
+/// that number. The matcher identifies files by an arbitrary label
+/// instead, one that carries no information about episodes.
 #[derive(Debug, Clone)]
 pub struct FileSummary<'a> {
-    /// The file's path, as shown to the model.
-    pub path: &'a str,
+    /// The file's label in the prompt and in the reply.
+    ///
+    /// Deliberately arbitrary: derived from nothing the model could read
+    /// an episode number into — not the file name, and not the file's
+    /// position in the batch either.
+    pub id: &'a str,
     /// The file's length, when known.
     ///
     /// Matching context, as in [`MatchRequest`]: together with the
@@ -135,8 +145,8 @@ pub struct GlobalMatchRequest<'a> {
     pub episodes: &'a [EpisodeInfo],
     /// The summarized files, in the order the files were handed over.
     ///
-    /// A file's number in the prompt — and in the reply — is its
-    /// position in this list, plus one.
+    /// A file's label — its [`FileSummary::id`] — is how it appears in
+    /// the prompt and in the reply.
     pub files: &'a [FileSummary<'a>],
 }
 
@@ -146,6 +156,14 @@ pub struct GlobalMatchRequest<'a> {
 /// The model sees all files at once, so it can assign each episode to the
 /// file that describes it best — the per-file prompt matches one file
 /// against the list in isolation and cannot weigh the batch.
+///
+/// File names never reach the prompt: an episode marker in a file name
+/// is often wrong — the reason the file is being matched — and a wrong
+/// marker would anchor the model onto it. Nor do the files' positions:
+/// a batch sorted by name tracks episode order, and "the first file is
+/// episode one" is exactly the easy wrong answer to avoid. Files are
+/// identified by their arbitrary label alone, and the prompt says the
+/// labels carry no episode information.
 pub fn build_global_prompt(request: &GlobalMatchRequest<'_>) -> String {
     let year = request
         .year
@@ -164,24 +182,19 @@ more than one episode.\n\n",
     push_episode_list(&mut prompt, request.episodes);
 
     prompt.push_str("\nThe summarized files are:\n");
-    for (index, file) in request.files.iter().enumerate() {
+    for file in request.files.iter() {
         let length = file
             .duration
-            .map(|duration| format!(", {}", describe_length(duration)))
+            .map(|duration| format!(" ({})", describe_length(duration)))
             .unwrap_or_default();
-        prompt.push_str(&format!(
-            "File {} ({}{length}):\n{}\n\n",
-            index + 1,
-            file.path,
-            file.summary
-        ));
+        prompt.push_str(&format!("File {}{length}:\n{}\n\n", file.id, file.summary));
     }
 
     prompt.push_str(
         "Match each file to the episode or episodes its summary describes. \
 Reply with ONLY one JSON object in this exact shape:\n\
-{\"matches\": [{\"file\": 1, \"episodes\": [2], \"confidence\": 0.9, \"reason\": \"one short sentence\"}]}\n\n\
-- One entry per file: \"file\" is the file's number above, and every file \
+{\"matches\": [{\"file\": \"kxt\", \"episodes\": [2], \"confidence\": 0.9, \"reason\": \"one short sentence\"}]}\n\n\
+- One entry per file: \"file\" is the file's label above, and every file \
 gets exactly one entry.\n\
 - \"episodes\": the episode numbers from the list that the file's summary \
 describes, in the order they appear in the file; an empty list when the \
@@ -189,6 +202,8 @@ summary does not identify them.\n\
 - \"confidence\": 0.0 to 1.0, how sure you are about that file.\n\
 - \"reason\": one short sentence.\n\n\
 Matching rules:\n\
+- A file's label is an arbitrary tag: it carries no information about \
+episodes — never infer an episode number from a label.\n\
 - Never assign the same episode number to two files: every episode belongs \
 to at most one file.\n\
 - When two files could fit the same episode, assign it to the file whose \
@@ -535,12 +550,12 @@ mod tests {
     fn global_prompt_lists_the_episodes_and_every_file() {
         let files = [
             FileSummary {
-                path: "episodes/bb.s01e01.mkv",
+                id: "kxt",
                 duration: Some(std::time::Duration::from_secs(57 * 60)),
                 summary: "A chemistry teacher starts cooking meth.",
             },
             FileSummary {
-                path: "episodes/bb.s01e02.mkv",
+                id: "mzp",
                 duration: None,
                 summary: "The two clean up a mess in an RV.",
             },
@@ -568,27 +583,26 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("- E2: \"(untitled)\""), "{prompt}");
-        // ...and every file, numbered, with path, duration, and summary.
-        assert!(
-            prompt.contains("File 1 (episodes/bb.s01e01.mkv, about 57 minutes):"),
-            "{prompt}"
-        );
+        // ...and every file, labeled, with duration and summary — no
+        // file name and no positional number anywhere: a name's episode
+        // marker or a list position could both be read as the episode,
+        // and neither may steer the match.
+        assert!(prompt.contains("File kxt (about 57 minutes):"), "{prompt}");
         assert!(
             prompt.contains("A chemistry teacher starts cooking meth."),
             "{prompt}"
         );
         // A file without a known duration simply lacks the length.
-        assert!(
-            prompt.contains("File 2 (episodes/bb.s01e02.mkv):"),
-            "{prompt}"
-        );
+        assert!(prompt.contains("File mzp:"), "{prompt}");
         assert!(
             prompt.contains("The two clean up a mess in an RV."),
             "{prompt}"
         );
-        // The reply contract is stated.
+        assert!(!prompt.contains(".mkv"), "{prompt}");
+        assert!(!prompt.contains("File 1"), "{prompt}");
+        // The reply contract is stated, with the label as a string.
         assert!(
-            prompt.contains("{\"matches\": [{\"file\": 1, \"episodes\": [2]"),
+            prompt.contains("{\"matches\": [{\"file\": \"kxt\", \"episodes\": [2]"),
             "{prompt}"
         );
     }
@@ -596,12 +610,17 @@ mod tests {
     #[test]
     fn global_prompt_states_the_assignment_rules() {
         let files = [FileSummary {
-            path: "a.mkv",
+            id: "kxt",
             duration: None,
             summary: "s",
         }];
         let prompt = build_global_prompt(&global_request(&files, &[]));
 
+        // The labels carry no episode information...
+        assert!(
+            prompt.contains("never infer an episode number from a label"),
+            "{prompt}"
+        );
         // The global constraints that set this mode apart from the
         // per-file matching...
         assert!(

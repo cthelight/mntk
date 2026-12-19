@@ -27,6 +27,7 @@
 //! it best, no episode claimed twice.
 
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -363,17 +364,17 @@ fn run_match_together(
         bail!("no file could be summarized");
     }
 
-    // Pass 2: one matching pass over all summaries — a file's number in
-    // the prompt is its position in the list, plus one.
-    let paths: Vec<String> = summarized
-        .iter()
-        .map(|(file, _)| file.display().to_string())
-        .collect();
+    // Pass 2: one matching pass over all summaries. Neither file names
+    // nor list positions reach the prompt: an episode marker in a file
+    // name is often wrong — the very thing being fixed — and a batch
+    // sorted by name tracks episode order, inviting "the first file is
+    // episode one". Files are identified by arbitrary labels instead.
+    let labels = file_labels(summarized.iter().map(|(file, _)| file.as_path()));
     let summaries: Vec<FileSummary<'_>> = summarized
         .iter()
-        .zip(&paths)
-        .map(|((file, summary), path)| FileSummary {
-            path: path.as_str(),
+        .zip(&labels)
+        .map(|((file, summary), label)| FileSummary {
+            id: label.as_str(),
             duration: mntk_matroska::duration(file).ok().flatten(),
             summary: summary.as_str(),
         })
@@ -393,8 +394,8 @@ fn run_match_together(
     let mut claimed: HashSet<u32> = HashSet::new();
     let mut done = 0;
     let mut skipped = failed;
-    for (index, (file, _)) in summarized.iter().enumerate() {
-        let Some(entry) = matches.iter().find(|entry| entry.file == index + 1) else {
+    for ((file, _), label) in summarized.iter().zip(&labels) {
+        let Some(entry) = matches.iter().find(|entry| entry.file == *label) else {
             skipped += 1;
             skip(file, "the LLM returned no match for this file")?;
             continue;
@@ -439,6 +440,63 @@ fn run_match_together(
         println!("done: {done} renamed, {skipped} skipped");
     }
     Ok(())
+}
+
+/// The label alphabet for global-match file labels: lowercase
+/// consonants only. No digits — a label like "k7q" invites the model to
+/// read episode 7 into it — and no vowels, because three random letters
+/// occasionally spell a word.
+const LABEL_ALPHABET: &[u8] = b"bcdfghjkmnpqrstvwxyz";
+
+/// One opaque label per file, for the global-match prompt and reply.
+///
+/// Labels are derived from a fixed-key hash of the file's path, so the
+/// same batch always produces the same labels, and they carry no
+/// information about episodes: a label like "1" or "e05" would invite
+/// the model to read an episode number into it.
+fn file_labels<'a>(paths: impl Iterator<Item = &'a Path>) -> Vec<String> {
+    let mut used: HashSet<String> = HashSet::new();
+    paths.map(|path| unique_label(path, &mut used)).collect()
+}
+
+/// The label for one file: three characters from [`LABEL_ALPHABET`],
+/// re-hashed with a salt while the label is taken.
+///
+/// The three-character space holds 21³ = 9,261 labels — plenty for a
+/// season, but two paths can collide, and a duplicate label would make
+/// two files indistinguishable in the reply. So a taken label is never
+/// handed out: the path is re-hashed with a salt until the label is
+/// free, and should that space ever saturate, the label grows a
+/// character instead. Uniqueness is guaranteed by `used`; the caps only
+/// bound a pathological batch, which would need billions of files to
+/// exhaust even an eight-character label.
+fn unique_label(path: &Path, used: &mut HashSet<String>) -> String {
+    for len in 3..=8 {
+        for salt in 0..1_000u64 {
+            let label = label_at(path, salt, len);
+            if used.insert(label.clone()) {
+                return label;
+            }
+        }
+    }
+    unreachable!("21^8 labels dwarfs any batch; the space cannot exhaust")
+}
+
+/// The label for `path` at a given salt and length: the first `len`
+/// characters of the hash, read in base [`LABEL_ALPHABET`].
+fn label_at(path: &Path, salt: u64, len: usize) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    salt.hash(&mut hasher);
+    let mut value = hasher.finish();
+    let alphabet = LABEL_ALPHABET.len() as u64;
+    (0..len)
+        .map(|_| {
+            let index = (value % alphabet) as usize;
+            value /= alphabet;
+            LABEL_ALPHABET[index] as char
+        })
+        .collect()
 }
 
 /// Reports a skip and returns the `false` outcome.
@@ -1399,6 +1457,59 @@ mod tests {
             Some("cfg")
         );
         assert_eq!(first_set([None, None, None]), None);
+    }
+
+    #[test]
+    fn file_labels_are_three_consonants() {
+        let files = [PathBuf::from("Show.S01E02.1080p.mkv")];
+        let labels = file_labels(files.iter().map(|file| file.as_path()));
+        assert_eq!(labels.len(), 1);
+        let label = &labels[0];
+        assert_eq!(label.len(), 3, "three characters by default: {label}");
+        assert!(
+            label.chars().all(|c| LABEL_ALPHABET.contains(&(c as u8))),
+            "letters only — no digit can be read as an episode: {label}"
+        );
+    }
+
+    #[test]
+    fn file_labels_are_deterministic() {
+        let files: Vec<PathBuf> = (0..10)
+            .map(|index| PathBuf::from(format!("show - {index:02}.mkv")))
+            .collect();
+        let first = file_labels(files.iter().map(|file| file.as_path()));
+        let second = file_labels(files.iter().map(|file| file.as_path()));
+        assert_eq!(first, second, "the same batch labels the same");
+    }
+
+    #[test]
+    fn file_labels_never_collide() {
+        // 300 paths against a 21³ = 9,261 label space: by the birthday
+        // paradox, several first-try collisions occur (three with these
+        // exact paths) — and every label must still be unique, the
+        // salted re-hash resolving each clash.
+        let files: Vec<PathBuf> = (0..300)
+            .map(|index| PathBuf::from(format!("show - episode {index:03}.mkv")))
+            .collect();
+        let labels = file_labels(files.iter().map(|file| file.as_path()));
+        let unique: HashSet<&String> = labels.iter().collect();
+        assert_eq!(unique.len(), labels.len(), "no two files share a label");
+        assert!(
+            labels.iter().all(|label| (3..=8).contains(&label.len())),
+            "labels stay short"
+        );
+    }
+
+    #[test]
+    fn unique_label_resolves_a_taken_label() {
+        // The collision path, forced: a path whose natural label is
+        // already used must re-hash to a different, unused one.
+        let path = Path::new("show - episode 007.mkv");
+        let taken = label_at(path, 0, 3);
+        let mut used: HashSet<String> = HashSet::from([taken.clone()]);
+        let label = unique_label(path, &mut used);
+        assert_ne!(label, taken, "the taken label is never handed out");
+        assert!(used.contains(&label), "the new label joins the used set");
     }
 
     #[test]
